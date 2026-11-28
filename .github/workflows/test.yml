@@ -3,6 +3,9 @@ name: test
 on:
   push:
   pull_request:
+  # Weekly too, so a change in Haxe's nightly build shows up without a push.
+  schedule:
+    - cron: "0 6 * * 1"
 
 jobs:
   behavior:
@@ -52,4 +55,52 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: logs-${{ matrix.os }}
+          path: tests/behavior/logs/
+
+  # Haxe 5 isn't released yet. Its nightly build is tried on Linux, and a failure there is shown
+  # without failing the run.
+  haxe-nightly:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/../ms-playwright
+    steps:
+      - uses: actions/checkout@v4
+
+      # (For neko and haxelib's setup. The nightly's own haxe and haxelib go first on the PATH below.)
+      - uses: krdlab/setup-haxe@v1
+        with:
+          haxe-version: 4.3.7
+
+      - name: Install the Haxe nightly
+        run: |
+          mkdir -p "$RUNNER_TEMP/haxe-nightly"
+          curl -fsSL https://build.haxe.org/builds/haxe/linux64/haxe_latest.tar.gz | tar -xz -C "$RUNNER_TEMP/haxe-nightly" --strip-components=1
+          echo "$RUNNER_TEMP/haxe-nightly" >> "$GITHUB_PATH"
+          echo "HAXE_STD_PATH=$RUNNER_TEMP/haxe-nightly/std" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the headless Chromium
+        run: npx -y playwright@1.49.1 install --with-deps chromium-headless-shell
+
+      - name: Use this checkout as hotreload-hx
+        run: |
+          haxe --version
+          haxelib dev hotreload-hx .
+
+      - name: Behavior tests
+        run: python tests/behavior/run.py
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-haxe-nightly
           path: tests/behavior/logs/

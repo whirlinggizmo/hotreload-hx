@@ -133,7 +133,9 @@ def warnings():
     print("\n== warnings")
     os.makedirs(os.path.join(HERE, "out", "warn"), exist_ok=True)
     output = ["--js", "out/warn/main.js"]
-    r = subprocess.run(["haxe", "-cp", "warn", "-lib", "hotreload-hx", "--main", "Main", "-D", "hotreload", "--no-output"] + output,
+    # (One line per message, as Haxe 4 prints them by default: Haxe 5 prints them over several.)
+    r = subprocess.run(["haxe", "-cp", "warn", "-lib", "hotreload-hx", "--main", "Main", "-D", "hotreload", "-D", "message.reporting=classic",
+                        "--no-output"] + output,
                        cwd=HERE, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit("the warn/ build failed:\n" + r.stderr)
