@@ -290,12 +290,15 @@ class Builder {
 		mainFile = try Path.normalize(FileSystem.absolutePath(Context.resolvePath(mainClass.replace(".", "/") + ".hx"))) catch (_) null;
 		var dirs = [];
 		var excluded = [];
+		// (Normalized like the class paths, so a Windows directory's backslashes still match.)
+		var root = Path.removeTrailingSlashes(Path.normalize(cwd));
 		var j = 0;
 		while (j < args.length) {
 			if ((args[j] == "-cp" || args[j] == "-p" || args[j] == "--class-path") && j + 1 < args.length) {
 				var dir = Path.removeTrailingSlashes(Path.normalize(absolute(cwd, args[j + 1])));
 				var library = (dir + "/").contains("/.haxelib/");
-				if (dir.startsWith(Path.removeTrailingSlashes(cwd)) && FileSystem.exists(dir) && !dirs.contains(dir) && !excluded.contains(dir))
+				var inside = dir == root || dir.startsWith(root + "/");
+				if (inside && FileSystem.exists(dir) && !dirs.contains(dir) && !excluded.contains(dir))
 					(library ? excluded : dirs).push(dir);
 			}
 			j++;
