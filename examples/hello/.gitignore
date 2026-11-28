@@ -1,7 +1,5 @@
 out/
 web/hello.js
 web/hello.js.map
-web/.hotreload-changed
+web/.hotreload*
 web/*.hotreload.json
-web/.hotreload-statics.json
-web/.hotreload-classes

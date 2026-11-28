@@ -18,8 +18,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: krdlab/setup-haxe@v1
+        if: runner.os != 'macOS'
         with:
           haxe-version: 4.3.7
+
+      # setup-haxe has no build for Apple Silicon, so macOS takes Homebrew's (4.3.7 or later).
+      - name: Install Haxe (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install haxe
+          haxelib setup "$HOME/haxelib"
+          haxe --version
 
       - uses: actions/setup-node@v4
         with:

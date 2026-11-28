@@ -97,6 +97,15 @@ compiled out and `Reloader` does nothing.
 
 To target a later ES version, put `-D js-es=<n>` after `-lib hotreload-hx`.
 
+A hot build writes a few files beside its output: the dev server's build settings and caches
+that make the next build faster. Their names start with `.hotreload` or end in
+`.hotreload.json`, so two lines in `.gitignore` cover them:
+
+```
+web/.hotreload*
+web/*.hotreload.json
+```
+
 The library's defines and metadata are listed in [Defines and metadata](#defines-and-metadata).
 
 ## What survives a reload
@@ -219,28 +228,129 @@ hotreload: closure: src/Game.hx:30 changed (in Game.makeCallback, ones made befo
 hotreload: enum: game.Mood.Angry moved (index 2 to 3, unreached values match another case)
 ```
 
-These come from a few limits:
+Each of these comes from one of the limits below. Most have a simple way around them.
 
-- **A reload doesn't call anything again.** It changes what the next call runs, but it doesn't
-  make that call. A function the program keeps calling, such as one called every frame, runs
-  the new code on its next call. Code that has already done its job, such as `main`, the
-  constructor of an object that already exists, or the setup of the current level, only picks
-  up an edit when the program calls it again. For `main`, that means a restart. To help you
-  find these, a reload reports edits to `main` and to constructors. It can't tell whether the
-  program will call any other function again, so it can't report the rest. To run something
-  again after a reload, call it from an `@:afterHotReload` function.
-- **Closures keep their old body.** A lambda is a closure too, so it has the same limit.
-  Because a reload can't tell whether an old closure is still around, it reports every closure
-  you edit. To keep an edit reloadable, pass a method instead (`onLoaded`), or keep the lambda
-  to a single call to a named function (`file -> loaded(file)`) and make the edits in that
-  function. The lambda is the one to use when the callback needs local variables, since it can
-  pass them along (`file -> loaded(file, ship)`).
-- **Renamed fields aren't moved.** On existing objects, a renamed or removed field is
-  `undefined`. A field you add without an initializer is `undefined` on them as well.
-- **Only reachable objects are updated.** An object that no static leads to keeps its old
-  class, although its methods still forward to the new code. The same applies to an enum value
-  with arguments. If you insert constructors before it, it can match the wrong `case`, and that
-  is reported.
+### A reload doesn't call anything again
+
+A reload changes what the next call runs, but it doesn't make that call. A function the program
+keeps calling, such as one called every frame, runs the new code on its next call. Code that has
+already done its job, such as `main`, the constructor of an object that already exists, or the
+setup of the current level, only picks up an edit when the program calls it again. For `main`,
+that means a restart.
+
+A reload reports edits to `main` and to constructors. It can't tell whether the program will
+call any other function again, so it can't report the rest.
+
+To run setup again after a reload, call it from an `@:afterHotReload` function:
+
+```haxe
+// Before: editing the walls does nothing until a restart.
+static function main() {
+	new hotreload.Reloader();
+	level.addWalls();
+}
+
+// After: the walls are built again on every reload.
+@:afterHotReload static function rebuildWalls() {
+	level.clearWalls();
+	level.addWalls();
+}
+```
+
+A loop that `main` runs itself is part of `main` too, so an edit to its body doesn't take
+effect. Put the body in a function that the loop calls:
+
+```haxe
+// Before: edits inside the loop need a restart.
+while (window.isOpen()) {
+	player.move(input());
+	draw(player);
+}
+
+// After: frame() is called again every frame, so edits to it take effect.
+while (window.isOpen())
+	frame();
+```
+
+This only comes up with a loop that lets the page run between frames, such as a raylib program
+built with Asyncify. A plain `while` loop in JavaScript blocks the page, and nothing reloads.
+
+A constructor only runs for new objects. A value it sets that you want to tune is better as a
+static, which takes the new value when you edit it:
+
+```haxe
+// Before: editing 2.0 only changes enemies made after the reload.
+public function new() {
+	speed = 2.0;
+}
+
+// After: every enemy moves at the new speed on the next frame.
+static var speed = 2.0;
+function update(dt:Float) x += speed * dt;
+```
+
+### Closures keep their old body
+
+A closure (a lambda or a local function) made before the reload runs the body it was made with.
+Because a reload can't tell whether an old closure is still around, it reports every closure you
+edit. Keep the lambda to a single call to a named function, and make your edits there:
+
+```haxe
+// Before: buttons made before the reload keep the old body.
+button.onClick = () -> {
+	score += 10;
+	flash();
+};
+
+// After: the lambda only forwards, so edits to scored() take effect.
+button.onClick = () -> scored();
+```
+
+Passing a method works too (`button.onClick = scored`). The lambda is the one to use when the
+callback needs local variables, since it can pass them along (`file -> loaded(file, ship)`).
+
+### Existing objects keep their field values
+
+A reload gives existing objects the new methods, but their fields keep the values they have:
+
+- **A field you add** starts at its initializer on existing objects. Without an initializer, it
+  is `undefined` on them.
+- **An edited initializer** only applies to new objects.
+- **A field whose type changed** keeps its value on existing objects.
+- **A renamed or removed field** isn't moved. The new name is `undefined` on existing objects.
+
+To give existing objects a new value, set it from an `@:afterHotReload` function. It runs on
+every reload, so take it out once the objects have the value:
+
+```haxe
+@:afterHotReload static function retune() {
+	for (enemy in enemies)
+		enemy.shield = 20;
+}
+```
+
+### Only reachable objects are updated
+
+An object that no static leads to keeps its old class, although its methods still forward to
+the new code. The same applies to an enum value with arguments. If you insert constructors
+before it, it can match the wrong `case`, and that is reported. Keep the objects you care about
+in a static, or in something a static leads to:
+
+```haxe
+static var enemies:Array<Enemy> = [];
+```
+
+### What a hot build needs
+
+- **JavaScript, ES6 or later.** `-lib hotreload-hx` sets `-D js-es=6`, and a hot build that
+  forces it lower stops with an error. Native builds don't reload. See
+  [hxcpp and cppia](#hxcpp-and-cppia).
+- **One build per hxml.** A hot build stops with an error on `--next` or `--each`. Give each of
+  your other builds its own hxml.
+- **One bundle.** A web worker started from the same bundle reloads with the page. One built
+  from a separate hxml isn't rebuilt or reloaded.
+
+### When a reload fails
 
 If something goes wrong during a reload, the program keeps running and the next save tries
 again:
@@ -271,7 +381,8 @@ haxe -lib hotreload-hx --run hotreload.DevServer [options] build.hxml
 | `--reload-define <name[=v]>`   | A define used only for the rebuilds, not the first build.                      |
 | `--no-compilation-server`      | Runs a separate `haxe` for each rebuild instead of a compilation server.       |
 | `--sidecar <command>`          | Runs a command alongside the server, such as an HTTPS proxy.                    |
-| `--log <file>`                 | Writes the server's output to a file.                                          |
+| `--log <file>`                 | Writes the server's output, and the builds', to a file.                        |
+| `--stop-with-stdin`            | Stops the server when its standard input closes.                               |
 | `--help`                       | Lists the options.                                                             |
 
 Only your project's own source directories are watched, not the libraries it uses (including
@@ -435,8 +546,9 @@ examples/hello/   the example above
 ```
 
 Run `python3 tests/behavior/run.py` after a change. It exits with 1 if anything differs from
-what's expected. To use a local clone, run `haxelib dev hotreload-hx <clone>`. Development and
-testing so far have been on Linux.
+what's expected. To use a local clone, run `haxelib dev hotreload-hx <clone>`. GitHub Actions
+runs the same tests on Linux, Windows and macOS for each push
+([`.github/workflows/test.yml`](.github/workflows/test.yml)).
 
 ## License
 
