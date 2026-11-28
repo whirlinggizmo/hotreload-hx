@@ -4,9 +4,9 @@
 	"license": "MIT",
 	"tags": ["js", "hotreload", "gamedev"],
 	"description": "Hot reload for Haxe JavaScript programs, in the browser or node: save a .hx file and the running program switches to the new code without losing its state.",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"classPath": "src/",
-	"releasenote": "Every static keeps its value, and @:hot is deprecated. Static callbacks, enum constants, Map keys, Sets and workers now reload. A reload reports edits it cannot bring in, and survives failing hooks and bad builds. Defines and metadata are registered with Haxe. Reloader.update, watchAssets and dispose are removed. hxcpp/cppia support is frozen on the hxcpp branch.",
+	"releasenote": "Classes that import each other's statics (import A.* in B, import B.* in A) now build hot on Haxe 4.3: classes are read after typing instead of through a build macro on each one. An object no static leads to switches to the new class on first use. An edited number, string, boolean or enum default moves the objects still at the old value, and a renamed field keeps its value. An edit inside a while loop in main is reported with the loop's line. Reload builds are faster on large programs. New: an HTTPS proxy to run as a sidecar (tools/tls-proxy.js), {port} and {hotreload} in sidecar arguments, and --cross-origin-isolated. The dev server finds a project's class paths on Windows. Tested on Haxe 4.3.7 and Haxe 5's nightly build.",
 	"contributors": [],
 	"dependencies": {}
 }
