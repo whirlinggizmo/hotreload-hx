@@ -11,7 +11,8 @@ The same code builds as a normal release program, with nothing extra in it.
 
 ## Try it
 
-You need Haxe 4.3 or later and a browser. Install the library from GitHub:
+You need Haxe 4.3 or later and a browser. It's tested on Haxe 4.3.7 and on Haxe 5's nightly
+build. Install the library from GitHub:
 
 ```bash
 haxelib git hotreload-hx https://github.com/whirlinggizmo/hotreload-hx
@@ -649,8 +650,10 @@ examples/hello/   the example above
 
 Run `python3 tests/behavior/run.py` after a change. It exits with 1 if anything differs from
 what's expected. To use a local clone, run `haxelib dev hotreload-hx <clone>`. GitHub Actions
-runs the same tests on Linux, Windows and macOS for each push
-([`.github/workflows/test.yml`](.github/workflows/test.yml)).
+runs the same tests on Linux, Windows and macOS with Haxe 4.3.7 for each push
+([`.github/workflows/test.yml`](.github/workflows/test.yml)). It also runs them on Linux with
+Haxe's nightly build, on each push and every Monday. That job can fail without failing the
+run, since Haxe 5 isn't released yet.
 
 ## License
 
