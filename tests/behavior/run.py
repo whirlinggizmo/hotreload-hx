@@ -385,12 +385,21 @@ def dev_collections():
 
 
 def headless_chromium():
-    """a headless Chromium to open a page with: $CHROMIUM, or Playwright's, or None"""
+    """a headless Chromium to open a page with: $CHROMIUM, or Playwright's (where
+    $PLAYWRIGHT_BROWSERS_PATH puts it, or its cache on Linux, macOS or Windows), or None"""
     import glob
     if os.environ.get("CHROMIUM"):
         return os.environ["CHROMIUM"]
-    found = sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell")))
-    return found[-1] if found else None
+    caches = [os.environ.get("PLAYWRIGHT_BROWSERS_PATH"), os.path.expanduser("~/.cache/ms-playwright"),
+              os.path.expanduser("~/Library/Caches/ms-playwright"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright")]
+    for cache in caches:
+        if not cache or not os.path.isdir(cache):
+            continue
+        found = sorted(glob.glob(os.path.join(cache, "chromium_headless_shell-*", "*", "chrome-headless-shell*")))
+        found = [f for f in found if os.path.isfile(f) and os.path.basename(f) in ("chrome-headless-shell", "chrome-headless-shell.exe")]
+        if found:
+            return found[-1]
+    return None
 
 
 def dev_worker():
