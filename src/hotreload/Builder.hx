@@ -527,7 +527,7 @@ class Builder {
 	static var kept:{key:String, path:String, files:Map<String, FileRecords>};
 
 	/** The version of the records' format, which a cache from another one is not read with. **/
-	static inline var RECORDS_FORMAT = 4;
+	static inline var RECORDS_FORMAT = 5;
 
 	/**
 		Reads every class of the program, after typing, for the reload's data.
@@ -1264,6 +1264,32 @@ private class Written {
 		return t.length > 40 ? t.substr(0, 37) + "..." : t;
 	}
 
+	/**
+		Returns the `while` and `do` loops in the code, outside any closure and any other such
+		loop, each with its hash and its line, and the hash of the code around them.
+
+		A loop in `main` may be the program's own frame loop, which keeps running the body it
+		started with. A reload says so when only such a loop changed (`JsSwap.compareCode`).
+		A `for` loop there is most likely setup that has run, so it is not counted.
+
+		@return  The loops as JSON, and the hash of the code with each loop left out. Null
+			when the code has no such loop.
+	**/
+	public function loops():Null<{loops:Array<String>, outside:String}> {
+		var found = [];
+		function strip(x:Expr):Expr
+			return switch (x.expr) {
+				case EWhile(_, _, _):
+					var line = file.lineOf(offset + haxe.macro.Context.getPosInfos(x.pos).min);
+					found.push('{"hash":${haxe.Json.stringify(exprHash(x))},"at":${haxe.Json.stringify(file.name + ":" + line)}}');
+					macro __loop__;
+				case EFunction(_, _): x;
+				default: x.map(strip);
+			}
+		var outside = strip(expr);
+		return found.length == 0 ? null : {loops: found, outside: exprHash(outside)};
+	}
+
 	/** Returns each closure in the code, with its hash and its line, as JSON. **/
 	public function closures():Array<String> {
 		if (closureList == null) {
@@ -1322,6 +1348,7 @@ private class Written {
 **/
 private class CodeInfo {
 	var main:String;
+	var mainLoops:{loops:Array<String>, outside:String};
 	var ctor:String;
 	var fields:Array<String> = [];
 	var closures:Array<String> = [];
@@ -1339,8 +1366,10 @@ private class CodeInfo {
 	public function method(name:String, body:Written, isStatic:Bool, mainClass:Bool) {
 		if (name == "new" && !isStatic)
 			ctor = body.codeHash();
-		else if (name == "main" && isStatic && mainClass)
+		else if (name == "main" && isStatic && mainClass) {
 			main = body.codeHash();
+			mainLoops = body.loops();
+		}
 		var found = body.closures();
 		if (found.length > 0)
 			closures.push('${haxe.Json.stringify(name)}:[${found.join(",")}]');
@@ -1379,6 +1408,8 @@ private class CodeInfo {
 		var info = [];
 		if (main != null)
 			info.push('"main":${haxe.Json.stringify(main)}');
+		if (mainLoops != null)
+			info.push('"mainLoops":{"outside":${haxe.Json.stringify(mainLoops.outside)},"loops":[${mainLoops.loops.join(",")}]}');
 		if (ctor != null)
 			info.push('"ctor":${haxe.Json.stringify(ctor)}');
 		info.push('"fields":{${fields.join(",")}}');

@@ -40,6 +40,10 @@ using StringTools;
 	  suits something the page loads once, which the first build makes and a reload build does
 	  not need (for example, a wasm engine the page loads).
 	- `--no-compilation-server`: Builds each reload with a separate `haxe` process.
+	- `--cross-origin-isolated`: Sends the headers that make the page cross-origin isolated
+	  (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`),
+	  for `SharedArrayBuffer` and so threaded wasm. A cross-origin resource the page loads must
+	  then allow it (CORS or `Cross-Origin-Resource-Policy`), so it is off by default.
 	- `--stop-with-stdin`: Stops when standard input closes. A program that starts the server with
 	  a pipe there stops it when that program ends, however it ends (`serve` uses this).
 	- `--log <file>`: Writes the server's messages, and the builds', to the file instead of the
@@ -99,13 +103,15 @@ a source file is saved. The running page or node program then switches to the ne
                               server's port, and {hotreload} this library's directory, as in
                               node {hotreload}/tools/tls-proxy.js --to {port} --cert C --key K.
   --log <file>                Writes the server's output, and the builds', to a file.
+  --cross-origin-isolated     Sends COOP and COEP headers, so the page can use SharedArrayBuffer
+                              (threaded wasm). Cross-origin resources must then allow it.
   --stop-with-stdin           Stops the server when its standard input closes.
   --help                      Shows this help.
 
 To start the server from an hxml instead:
   --macro hotreload.DevServer.serve(\"build.hxml\", {port: 8064, mounts: {\"/assets\": \"assets\"}})
-serve takes port, mounts, watch, reloadDefines, compilationServer, sidecars, background, log and
-restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
+serve takes port, mounts, watch, reloadDefines, compilationServer, crossOriginIsolated, sidecars,
+background, log and restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 
 	/**
 		The interval between source checks, in seconds.
@@ -150,6 +156,9 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 
 	/** The log file for the server's messages (`--log`), or null for the terminal. **/
 	static var log:sys.io.FileOutput;
+
+	/** Whether every answer carries the headers for cross-origin isolation (`--cross-origin-isolated`). **/
+	static var isolated = false;
 
 	static var logLock = new Mutex();
 
@@ -204,6 +213,8 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 					useServer = false;
 				case "--reload-define":
 					reloadDefines.push(args[++i]);
+				case "--cross-origin-isolated":
+					isolated = true;
 				case "--log":
 					log = File.write(args[++i]);
 				case "--sidecar":
@@ -319,8 +330,8 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 
 		@param build  The build's arguments: an hxml, or an array of arguments.
 		@param options  Optional. `port` defaults to `-D hotreload-port=<n>`'s, or 8080.
-		`mounts`, `watch`, `reloadDefines`, `compilationServer` and `sidecars` match the
-		command-line options. Each sidecar is an array of its arguments. `log` defaults to
+		`mounts`, `watch`, `reloadDefines`, `compilationServer`, `crossOriginIsolated` and
+		`sidecars` match the command-line options. Each sidecar is an array of its arguments. `log` defaults to
 		`.hotreload-<port>.log`.
 	**/
 	public static function serve(build:haxe.extern.EitherType<String, Array<String>>, ?options:{
@@ -332,6 +343,7 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 		?background:Bool,
 		?log:String,
 		?restart:Bool,
+		?crossOriginIsolated:Bool,
 		?sidecars:Array<Array<String>>
 	}) {
 		var port = options != null && options.port != null ? options.port : macroPort();
@@ -351,6 +363,8 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 					args = args.concat(["--reload-define", d]);
 			if (options.compilationServer == false)
 				args.push("--no-compilation-server");
+			if (options.crossOriginIsolated == true)
+				args.push("--cross-origin-isolated");
 			if (options.sidecars != null)
 				for (command in options.sidecars)
 					args = args.concat(["--sidecar", haxe.Json.stringify(command)]);
@@ -1066,6 +1080,8 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 			case 403: "Forbidden";
 			default: "Not Found";
 		}
+		if (isolated)
+			extra += "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n";
 		var head = 'HTTP/1.1 $status $reason\r\nContent-Type: $type\r\nContent-Length: ${body.length}\r\n'
 			+ 'Accept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n${extra}Connection: close\r\n\r\n';
 		Stream.write(client, [Buffer.fromString(head), Buffer.fromBytes(body)], (_, _) -> {

@@ -38,11 +38,15 @@ it runs, and its builds. It checks the rules for statics:
   a native Map's keys and a native Set's items are walked;
 - a web worker started from the hot bundle takes on the new code with the page (in
   headless Chromium, when there is one);
+- --cross-origin-isolated sends COOP and COEP only when given, and the page is then isolated
+  (in headless Chromium, when there is one);
 - tools/tls-proxy.js, a sidecar found through {hotreload} and pointed at {port}, serves the
   build over HTTPS, refuses the server's local-only endpoints, and stops with the server
   (when openssl is there to make its certificate);
 - an edit a reload cannot bring in is said: main, a closure, a constructor, a field
   initializer and a renamed field;
+- an edit inside a `while` loop in main is said to be in that loop, with what to do; one
+  inside a `for` loop there (setup) is said as an edit to main;
 - classes that import each other's statics (`import B.*` in A and `import A.*` in B) build
   hot, and a field whose first value is a bare enum abstract value or such a static's call
   starts from it on an object a reload carries over, also when the reload that added the
@@ -399,6 +403,87 @@ def dev_tls():
     return False
 
 
+def dev_isolated():
+    """isolated/, served with and without --cross-origin-isolated: whether the isolation
+    headers come only with it, and the page is isolated with them (SharedArrayBuffer there),
+    in headless Chromium when there is one. True, False, or None when the server didn't start"""
+    print("\n== cross-origin isolation, when asked for")
+    import urllib.request
+    work = os.path.join(HERE, "out", "isolated")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "isolated"), work)
+    for flag in [[], ["--cross-origin-isolated"]]:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        name = "on" if flag else "off"
+        server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port)] + flag + ["build.hxml"],
+                         os.path.join(LOGS, f"dev-isolated-{name}-server.log"))
+        browser = None
+        try:
+            if not server.wait(r"hotreload: ready", timeout=120, show=False):
+                return None
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/index.html", timeout=10) as r:
+                headers = (r.headers.get("Cross-Origin-Opener-Policy"), r.headers.get("Cross-Origin-Embedder-Policy"))
+            want = ("same-origin", "require-corp") if flag else (None, None)
+            print(f"    | {name}: {headers}")
+            if headers != want:
+                print(f"    !! headers {headers}, expected {want}")
+                return False
+            chromium = headless_chromium()
+            if flag and chromium:
+                browser = Program(work, [chromium, "--no-sandbox", "--enable-logging=stderr", "--v=0",
+                                         "--user-data-dir=" + os.path.join(work, "profile"), f"http://127.0.0.1:{port}/index.html"],
+                                  os.path.join(LOGS, "dev-isolated-browser.log"))
+                deadline = time.time() + 60
+                said = None
+                while said is None and time.time() < deadline:
+                    found = re.findall(r'"(isolated-test [^"]*)"', open(browser.log).read())
+                    said = found[0] if found else None
+                    time.sleep(0.1)
+                print(f"    | {said}")
+                if said != "isolated-test isolated=true shared=true":
+                    return False
+        finally:
+            if browser:
+                browser.stop()
+            server.stop()
+    return True
+
+
+def dev_loop():
+    """loop/, edited twice: inside main's `while` loop, then inside its `for` loop. Its
+    reload messages about main, or None"""
+    print("\n== an edit inside a loop in main, said (JS)")
+    work = os.path.join(HERE, "out", "loop")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "loop"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"],
+                     os.path.join(LOGS, "dev-loop-server.log"))
+    p = None
+    main = os.path.join(work, "src", "Main.hx")
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120, show=False):
+            return None
+        env = dict(os.environ, HOTRELOAD_URL=f"http://127.0.0.1:{port}/__hotreload")
+        p = Program(work, ["node", "out/main.js"], os.path.join(LOGS, "dev-loop.log"), env=env)
+        if not p.wait(r"^frame v1", timeout=30):
+            return None
+        for old, new in [('"frame v1"', '"frame v2"'), ('"setup v1"', '"setup v2"')]:
+            save(main, open(main).read().replace(old, new))
+            if not p.wait(r"^hotreload: reload: done", timeout=60):
+                return None
+            time.sleep(0.3)
+        return [l for l in open(p.log).read().splitlines() if l.startswith("hotreload: main:")]
+    finally:
+        if p:
+            p.stop()
+        server.stop()
+
+
 def served_edit(name, edit_to, wait_first, prefixes):
     """a copy of name/ served with hotreload.DevServer and run in node, until it says
     wait_first, then edit_to(src) edits its sources, once: its lines with the prefixes, from
@@ -733,6 +818,11 @@ DEV_CODE = ["hotreload: closure: src/Main.hx:31 changed (in Main.main, ones made
             # the listener added before is removed, and an old method called with no object runs the new code
             "code unlisten=0 detached=version v2 tick v1 enemy=[hp=3 shield=20 mana=null energy=5 mood=Angry stance=2] tuned=[hp=3 shield=15 mana=null energy=5 mood=Sleepy stance=3] hidden=[hp=3 shield=20 mana=null energy=5 mood=Angry stance=2]"]
 
+# the loop test's lines: an edit inside main's while loop names the loop, one inside its
+# for loop (setup that has run) doesn't
+DEV_LOOP = ["hotreload: main: Main.main changed in the loop at src/Main.hx:13 (a running loop keeps its old body); move the body into a function the loop calls",
+            "hotreload: main: Main.main changed (not run again); use an @:afterHotReload hook"]
+
 # the recovery test's lines: no "recovery wrong" among them (the running code's enum
 # constants keep their indices after a failed load)
 DEV_RECOVERY = ["recovery v1 count=2 edited=20",
@@ -789,6 +879,9 @@ def check(name, result):
     if "dev_code" in result and result["dev_code"] != DEV_CODE:
         print(f"  FAILED {name}, what a reload cannot bring in: {result['dev_code']!r}, expected {DEV_CODE!r}")
         failures += 1
+    if "dev_loop" in result and result["dev_loop"] != DEV_LOOP:
+        print(f"  FAILED {name}, an edit inside a loop in main: {result['dev_loop']!r}, expected {DEV_LOOP!r}")
+        failures += 1
     if "dev_imports" in result and result["dev_imports"] != DEV_IMPORTS:
         print(f"  FAILED {name}, classes that import each other's statics: {result['dev_imports']!r}, expected {DEV_IMPORTS!r}")
         failures += 1
@@ -803,6 +896,9 @@ def check(name, result):
         failures += 1
     if result.get("dev_watch") is False:
         print(f"  FAILED {name}: the DevServer didn't watch and build a directory it was told to watch")
+        failures += 1
+    if result.get("dev_isolated") is not True:
+        print(f"  FAILED {name}: --cross-origin-isolated didn't send its headers only when asked, or didn't isolate the page")
         failures += 1
     if result.get("dev_tls") is False:
         print(f"  FAILED {name}: the TLS proxy tool didn't serve the build, refuse the local-only endpoints, or stop with the server")
@@ -834,6 +930,8 @@ if __name__ == "__main__":
     result["dev_code"] = dev_code()
     result["dev_worker"] = dev_worker()
     result["dev_tls"] = dev_tls()
+    result["dev_isolated"] = dev_isolated()
+    result["dev_loop"] = dev_loop()
     result["dev_imports"] = dev_imports()
     result["dev_recovery"] = dev_recovery()
     result["server"] = server()

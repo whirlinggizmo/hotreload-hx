@@ -278,7 +278,13 @@ static function main() {
 ```
 
 A loop that `main` runs itself is part of `main` too, so an edit to its body doesn't take
-effect. Put the body in a function that the loop calls:
+effect. A reload names the loop:
+
+```
+hotreload: main: Main.main changed in the loop at src/Main.hx:13 (a running loop keeps its old body); move the body into a function the loop calls
+```
+
+Put the body in a function that the loop calls:
 
 ```haxe
 // Before: edits inside the loop need a restart.
@@ -411,6 +417,7 @@ haxe -lib hotreload-hx --run hotreload.DevServer [options] build.hxml
 | `--no-compilation-server`      | Runs a separate `haxe` for each rebuild instead of a compilation server.       |
 | `--sidecar <command>`          | Runs a command alongside the server, such as an HTTPS proxy.                    |
 | `--log <file>`                 | Writes the server's output, and the builds', to a file.                        |
+| `--cross-origin-isolated`      | Sends the headers for `SharedArrayBuffer`. See [Threads](#threads).            |
 | `--stop-with-stdin`            | Stops the server when its standard input closes.                               |
 | `--help`                       | Lists the options.                                                             |
 
@@ -431,7 +438,7 @@ the hxml can sit alongside your other tooling:
 ```
 
 `serve` takes these options: `port`, `mounts`, `watch`, `reloadDefines`, `compilationServer`,
-`sidecars`, `background`, `log` and `restart`.
+`crossOriginIsolated`, `sidecars`, `background`, `log` and `restart`.
 
 By default, the server runs until the `haxe` command ends, for example on Ctrl+C. With
 `background: true`, it keeps running on its own and writes its output to
@@ -508,6 +515,24 @@ The dev server only lets this machine stop it (`DevServer.stop`). Through a prox
 request seems to come from this machine, so the dev server refuses to stop for a request that
 carries `X-Forwarded-For`. The proxy above and Caddy add that header by themselves. nginx adds
 it with the line given.
+
+### Threads
+
+A page can only use `SharedArrayBuffer`, which threaded wasm needs (such as an emscripten build
+with `-pthread`), when it is cross-origin isolated. The dev server makes it so with
+`--cross-origin-isolated`, or `crossOriginIsolated: true` in `serve`. It then sends these
+headers with every file:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+It's off by default because of what the second header costs. With it, the browser blocks
+anything the page loads from another origin, such as a script, an image or a model from a CDN,
+unless that server allows it (with CORS, or `Cross-Origin-Resource-Policy: cross-origin`). The
+page's own files are fine. Nothing else needs these headers: WebGPU, WebGL, workers, audio and
+wasm without threads all work without them.
 
 ## Node and web workers
 

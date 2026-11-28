@@ -438,8 +438,20 @@ class JsSwap {
 	static function compareCode(name:String, was:Dynamic, now:Dynamic, oldEnums:Dynamic, newEnums:Dynamic):Dynamic {
 		if (was == null || now == null)
 			return null;
-		if (was.main != null && now.main != null && was.main != now.main)
-			log('main: $name.main changed (not run again); use an @:afterHotReload hook');
+		if (was.main != null && now.main != null && was.main != now.main) {
+			// Only inside main's own `while` loops: the loop keeps running the body it started with.
+			var inLoops:Array<Dynamic> = [];
+			var w:Dynamic = was.mainLoops, n:Dynamic = now.mainLoops;
+			if (w != null && n != null && w.outside == n.outside && w.loops.length == n.loops.length)
+				for (i in 0...(n.loops:Array<Dynamic>).length)
+					if (w.loops[i].hash != n.loops[i].hash)
+						inLoops.push(n.loops[i]);
+			if (inLoops.length > 0)
+				for (loop in inLoops)
+					log('main: $name.main changed in the loop at ${loop.at} (a running loop keeps its old body); move the body into a function the loop calls');
+			else
+				log('main: $name.main changed (not run again); use an @:afterHotReload hook');
+		}
 		if (was.ctor != null && now.ctor != null && was.ctor != now.ctor)
 			log('constructor: $name changed (existing objects not constructed again)');
 		var retunes:Array<Dynamic> = [];
