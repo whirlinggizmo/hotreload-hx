@@ -40,6 +40,10 @@ it runs, and its builds. It checks the rules for statics:
   headless Chromium, when there is one);
 - an edit a reload cannot bring in is said: main, a closure, a constructor, a field
   initializer and a renamed field;
+- classes that import each other's statics (`import B.*` in A and `import A.*` in B) build
+  hot, and a field whose first value is a bare enum abstract value or such a static's call
+  starts from it on an object a reload carries over, also when the reload that added the
+  field failed to load and its class's module is the compilation server's from then;
 - built through a compilation server, from its cache, into an output directory that isn't
   there yet, the program builds without false warnings.
 
@@ -467,6 +471,61 @@ def dev_code():
     return sorted(l for l in lines if l.startswith("hotreload:")) + [l for l in lines if not l.startswith("hotreload:")]
 
 
+def dev_imports():
+    """imports/, edited twice: fields added to the carried-over box, in the same reload as a
+    class that fails as the bundle loads, then that class fixed alone. The second reload's
+    box module is the one the compilation server kept from the first. Its lines, or None"""
+    print("\n== classes that import each other's statics, and fields added across a failed load (JS)")
+    work = os.path.join(HERE, "out", "imports")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "imports"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"],
+                     os.path.join(LOGS, "dev-imports-server.log"))
+    p = None
+
+    def change(name, *pairs):
+        path = os.path.join(work, "src", "game", name)
+        text = open(path).read()
+        for old, new in pairs:
+            assert old in text, old
+            text = text.replace(old, new)
+        save(path, text)
+
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120, show=False):
+            return None
+        env = dict(os.environ, HOTRELOAD_URL=f"http://127.0.0.1:{port}/__hotreload")
+        p = Program(work, ["node", "out/main.js"], os.path.join(LOGS, "dev-imports.log"), env=env)
+        if not p.wait(r"^imports v1", timeout=30):
+            return None
+        # (one save of both files, so one build has both)
+        late = os.path.join(work, "src", "game", "Late.hx")
+        box = os.path.join(work, "src", "game", "Box.hx")
+        box_text = open(box).read()
+        for old, new in [("\tvar names = [keyOf(\"a\")];\n", "\tvar names = [keyOf(\"a\")];\n\tpublic final mode:Fit = Cover;\n\tvar tags = [keyOf(\"t\")];\n"),
+                         ("'imports v1 fit=$fit names=$names'", "'imports v2 fit=$fit names=$names mode=$mode tags=$tags'")]:
+            assert old in box_text, old
+            box_text = box_text.replace(old, new)
+        late_text = open(late).read().replace("ready = true;", "ready = Main.fail() == 0;")
+        save(late, late_text)
+        save(box, box_text)
+        if not p.wait(r"^hotreload: reload: (done|cannot load)", timeout=60):
+            return None
+        time.sleep(0.5)
+        change("Late.hx", ("ready = Main.fail() == 0;", "ready = true;"))
+        if not p.wait(r"^imports v2", timeout=60):
+            return None
+        return [re.sub(r"cannot load .*", "cannot load", l) for l in open(p.log).read().splitlines()
+                if l.startswith(("imports ", "hotreload: reload: failed", "hotreload: reload: cannot"))]
+    finally:
+        if p:
+            p.stop()
+        server.stop()
+
+
 def dev_recovery():
     """recovery/, edited five times. An abstract's statics are kept, and an edited first value
     resets one. A hook that throws is reported and the reload completes. Reloads go on after
@@ -588,6 +647,12 @@ DEV_RECOVERY = ["recovery v1 count=2 edited=20",
                 "hotreload: reload: cannot load",
                 "hotreload: hook: Game.boom failed (boom)", "recovery v5 count=2 edited=11"]
 
+# the imports test's lines: the box before, the failed load, and the box after the fix,
+# its added fields from their first values
+DEV_IMPORTS = ["imports v1 fit=1 names=[box:a]",
+               "hotreload: reload: cannot load",
+               "imports v2 fit=1 names=[box:a] mode=2 tags=[box:t]"]
+
 # the collections test's lines, before and after: every key found, the new field on both
 DEV_COLLECTIONS = ["collections moods=a,b,c,d key=k,null item=k,null",
                    "collections moods=a,b,c,d key=k,5 item=k,5"]
@@ -628,6 +693,9 @@ def check(name, result):
     if "dev_code" in result and result["dev_code"] != DEV_CODE:
         print(f"  FAILED {name}, what a reload cannot bring in: {result['dev_code']!r}, expected {DEV_CODE!r}")
         failures += 1
+    if "dev_imports" in result and result["dev_imports"] != DEV_IMPORTS:
+        print(f"  FAILED {name}, classes that import each other's statics: {result['dev_imports']!r}, expected {DEV_IMPORTS!r}")
+        failures += 1
     if "dev_recovery" in result and result["dev_recovery"] != DEV_RECOVERY:
         print(f"  FAILED {name}, reloads after a failure: {result['dev_recovery']!r}, expected {DEV_RECOVERY!r}")
         failures += 1
@@ -666,6 +734,7 @@ if __name__ == "__main__":
     result["dev_collections"] = dev_collections()
     result["dev_code"] = dev_code()
     result["dev_worker"] = dev_worker()
+    result["dev_imports"] = dev_imports()
     result["dev_recovery"] = dev_recovery()
     result["server"] = server()
     print("\n== results")

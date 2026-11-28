@@ -24,6 +24,16 @@ typedef Stamp = {file:String, mtime:Float, size:Int};
 **/
 typedef FileUses = {mtime:Float, size:Int, uses:Array<StaticUse>, deps:Array<Stamp>};
 
+/**
+	A class's reload data, as `Builder.collect` keeps it between builds: what is added to its
+	line in the output, the instance fields whose initializers are taken, and where `@:hot` is
+	written, to warn about.
+**/
+typedef ClassRecord = {js:String, lines:Array<String>, inits:Array<String>, hot:Array<{file:String, min:Int, max:Int}>};
+
+/** A source file's classes' records (`Builder.collect`), with the file's stamp. **/
+typedef FileRecords = {mtime:Float, size:Int, classes:Map<String, ClassRecord>};
+
 private enum Mode {
 	Off;
 	Js;       // A hot build (-D hotreload), which hotreload.DevServer serves and rebuilds.
@@ -32,7 +42,7 @@ private enum Mode {
 #end
 
 /**
-	Provides the build macro that makes a JS build hot.
+	Provides the macros that make a JS build hot.
 
 	A build is hot with `--macro hotreload.Builder.init()` (which `-lib hotreload-hx` adds) and
 	`-D hotreload`, on a JS target. Without the define the macro does nothing. The same sources
@@ -43,12 +53,16 @@ private enum Mode {
 	included. Every static keeps its value, except one whose first value was edited (it starts
 	over from the new value) and one marked `@:resetOnHotReload`.
 
-	The macro adds each class's statics' types and first values, as written
-	(`__hot_statics__`). It adds a guard that keeps a reloaded bundle's `main` from running
-	again. It adds each class's field initializers, from which the new fields of an object a
-	reload carries over start. It registers the reload hooks. It replaces `$bind` with one that
-	follows a bound method to its new code, and does the same for a static function passed as a
-	value. It also records, for the DevServer, how to build the bundle again.
+	The main class is the one class built by a macro (`buildMain`). Its `main` gets a guard
+	that keeps a reloaded bundle's `main` from running again. Every other class is read after
+	typing (`collect`), since a build macro on each class breaks classes that import each
+	other's statics in Haxe 4. For each class, the output gets its statics' types and first
+	values as written (`__hot_statics__`), the code a reload compares (`__hot_code__`) and its
+	reload hooks (`__hot_hooks__`). A generated class holds the field initializers, from which
+	the new fields of an object a reload carries over start. The output's `$bind` is replaced
+	with one that follows a bound method to its new code, and the same is done for a static
+	function passed as a value. The macro also records, for the DevServer, how to build the
+	bundle again.
 **/
 class Builder {
 	#if macro
@@ -65,6 +79,9 @@ class Builder {
 
 	static var configured = false;
 
+	/** Whether this build's types were read, after typing. **/
+	static var typed = false;
+
 	public static function init() {
 		// Once per build, however many times the build names the library.
 		if (Context.defined("hotreload_initialized"))
@@ -78,6 +95,9 @@ class Builder {
 		mainFile = null;
 		configured = false;
 		staticValues = null;
+		attachments = null;
+		typed = false;
+		fileNames = null;
 		std = null;
 		own = null;
 		if (!Context.defined("hotreload"))
@@ -91,7 +111,12 @@ class Builder {
 		mode = Context.defined("hotreload_reload") ? JsReload : Js;
 		invalidate();
 		initJs();
-		Compiler.addGlobalMetadata("", "@:build(hotreload.Builder.build())", true, true, false);
+		// Nothing the program calls refers to the hooks' class. A reload finds it by name in
+		// each bundle (`JsSwap`), so every hot build loads it. (`Compiler.include` takes a
+		// package, not a module.)
+		Context.onAfterInitMacros(() -> Context.getModule("hotreload.Hooks"));
+		if (mainClass != null)
+			Compiler.addMetadata("@:build(hotreload.Builder.buildMain())", mainClass);
 	}
 
 	/**
@@ -181,12 +206,22 @@ class Builder {
 		var path = Context.defined("hotreload_config") ? Context.definedValue("hotreload_config") : absolute(cwd, js) + ".hotreload.json";
 		var output = absolute(cwd, js);
 		usesCache = Path.join([Path.directory(output), ".hotreload-statics.json"]);
+		recordsCache = Path.join([Path.directory(output), ".hotreload-classes"]);
 		Context.onAfterGenerate(() -> {
-			lateBind(output);
-			lateStatics(output);
+			if (!FileSystem.exists(output))
+				return;
+			var text = sys.io.File.getContent(output);
+			var changed = attach(lateBind(text));
+			if (changed != text)
+				sys.io.File.saveContent(output, changed);
 		});
 		Context.onAfterTyping(types -> {
+			// (Called again with the class collect defines.)
+			if (typed)
+				return;
+			typed = true;
 			findStaticValues(types);
+			collect(types);
 			if (configured)
 				return;
 			configured = true;
@@ -230,56 +265,18 @@ class Builder {
 		stays on the original's single line, so no line moves for the source map. A bundle with
 		no bound method has no `$bind`, and is left unchanged.
 	**/
-	static function lateBind(output:String) {
-		if (!FileSystem.exists(output))
-			return;
-		var text = sys.io.File.getContent(output);
+	static function lateBind(text:String):String {
 		var start = text.indexOf("\nfunction $bind(o,m) {");
 		if (start < 0)
-			return;
+			return text;
 		var end = text.indexOf("\n", start + 1);
 		if (end < 0)
 			end = text.length;
-		if (text.substring(start + 1, end) != LATE_BIND)
-			sys.io.File.saveContent(output, text.substring(0, start + 1) + LATE_BIND + text.substring(end));
+		if (text.substring(start + 1, end) == LATE_BIND)
+			return text;
+		return text.substring(0, start + 1) + LATE_BIND + text.substring(end);
 	}
 
-	/**
-		Makes each static function passed as a value late-bound in the output.
-
-		A static function passed as a value (`addEventListener("keydown", Game.onKey)`) is the
-		function itself. One passed before a reload would run the old code. The new code's
-		`Game.onKey` is another function, so removing it removes nothing. Each one that
-		findStaticValues finds is replaced by a function that calls it (`__hot_impl__`). The
-		replacement is added on its class's closing line, so no line moves for the source map.
-		A swap keeps that function and points it to the new code (JsSwap). A function whose
-		class is not in the output as Haxe writes it is reported as a warning.
-	**/
-	static function lateStatics(output:String) {
-		if (staticValues == null || !staticValues.keys().hasNext() || !FileSystem.exists(output))
-			return;
-		var text = sys.io.File.getContent(output);
-		var changed = false;
-		for (name => entry in staticValues) {
-			var start = text.indexOf('\nclass $name ');
-			var end = start < 0 ? -1 : text.indexOf("\n}", start + 1);
-			var names = [for (n in entry.names.keys()) n];
-			names.sort(Reflect.compare);
-			if (end < 0) {
-				for (n in names)
-					Context.warning('hotreload: ${entry.cls}.$n passed as a value keeps its old code after a reload ($name not found in the output); call it from a lambda, x -> $n(x)', entry.names.get(n));
-				continue;
-			}
-			end += 2;
-			var line = ' for (const k of ${haxe.Json.stringify(names)}) { const f = $name[k], w = function() { return w.__hot_impl__.apply(this,arguments); }; w.__hot_impl__ = f; $name[k] = w; }';
-			if (text.substr(end, line.length) == line)
-				continue;
-			text = text.substring(0, end) + line + text.substring(end);
-			changed = true;
-		}
-		if (changed)
-			sys.io.File.saveContent(output, text);
-	}
 
 	/**
 		Finds the project's own class paths and the main class's file.
@@ -314,7 +311,7 @@ class Builder {
 		their classes' JS names.
 
 		Each holds the position of its first use, reported when its class is not found in the
-		output. findStaticValues fills it, and lateStatics makes each function late-bound.
+		output. findStaticValues fills it, and attach makes each function late-bound.
 	**/
 	static var staticValues:Map<String, {cls:String, names:Map<String, Position>}>;
 
@@ -331,7 +328,7 @@ class Builder {
 		Finds the static functions the code passes as values, anywhere but in the standard
 		library and this one.
 
-		lateStatics makes them late-bound. A method of an object passed as a value is Haxe's
+		attach makes them late-bound. A method of an object passed as a value is Haxe's
 		`$bind`, which lateBind makes late-bound.
 
 		The walk is interpreted and grows with the program, so its finds are kept between builds
@@ -352,13 +349,7 @@ class Builder {
 					cache.set(file, entry);
 			} catch (_) {}
 		}
-		var changed = new Map<String, Bool>();
-		if (Context.defined("hotreload_invalidate")) {
-			var list = try sys.io.File.getContent(Context.definedValue("hotreload_invalidate")) catch (_) "";
-			for (f in list.split("\n"))
-				if (f != "")
-					changed.set(Path.normalize(FileSystem.absolutePath(f)), true);
-		}
+		var changed = changedFiles();
 		// The classes of each file, in the order the types come.
 		var byFile = new Map<String, Array<ClassType>>();
 		var files = [];
@@ -496,173 +487,402 @@ class Builder {
 		return [for (part in path) part.split("_").join("_$")].join("_");
 
 	/**
-		Builds every class of a hot build (`@:build`).
+		Builds the main class of a hot build (`@:build`), the one class the macro builds.
 
-		It adds the class's statics' types and first values, the reload hooks, and what an
-		object carried across a reload needs.
+		Its `main` returns at once in a reloaded bundle. The guard keeps the body's position,
+		so the body as written is what a reload compares (`CodeInfo`).
+
+		Every other class is read after typing (`collect`). A build macro on each class would
+		run before its imports are resolved, which Haxe 4 does in a way that breaks classes
+		that import each other's statics (`import A.*` in B and `import B.*` in A).
 	**/
-	public static function build():Array<Field> {
-		var ref = Context.getLocalClass();
-		if (ref == null)
-			return null;
-		var cls = ref.get();
-		return buildJs(cls, Context.getBuildFields(), fullName(cls.pack, cls.name));
+	public static function buildMain():Array<Field> {
+		var fields = Context.getBuildFields();
+		for (field in fields)
+			if (field.name == "main" && field.access.contains(AStatic))
+				switch (field.kind) {
+					case FFun(f) if (f.expr != null):
+						// A reloaded bundle's classes replace the running ones. Its main must not
+						// start the program a second time.
+						f.expr = {expr: EBlock([macro if (hotreload.Reloader.isReload()) return, f.expr]), pos: f.expr.pos};
+						return fields;
+					default:
+				}
+		return null;
+	}
+
+	/** The name of the class that holds the field initializers (`collect`). **/
+	static inline var INITS = "FieldInits";
+
+	/** What `attach` adds to each class in the output, by the class's JS name. **/
+	static var attachments:Map<String, Array<String>>;
+
+	/** The file the classes' records are kept in between builds, beside the output. **/
+	static var recordsCache:String;
+
+	/** The records of the build before, when the macro context was kept (`collect`). **/
+	static var kept:{key:String, path:String, files:Map<String, FileRecords>};
+
+	/** The version of the records' format, which a cache from another one is not read with. **/
+	static inline var RECORDS_FORMAT = 2;
+
+	/**
+		Reads every class of the program, after typing, for the reload's data.
+
+		For each class that is not the standard library's, it records the statics' types and
+		first values (`__hot_statics__`), the code a reload compares (`__hot_code__`), the
+		reload hooks (`__hot_hooks__`), and an abstract's registration under its name. `attach`
+		adds them to the output. The instance fields' initializers, already typed, become
+		functions of a generated class (`hotreload.FieldInits`), from which a carried-over
+		object's new fields start.
+
+		A class's record depends only on its file's text, the defines and the main class. The
+		records are kept between builds (recordsCache, beside the output), by each file's size
+		and modification time, so a file is read again only when it changed. The initializers
+		are typed code, taken every build, so a class has them in every bundle, also one built
+		after a bundle that added a field failed to load.
+	**/
+	static function collect(types:Array<ModuleType>) {
+		var started = haxe.Timer.stamp();
+		attachments = [];
+		sources = [];
+		var key = recordsKey();
+		// A compilation server that keeps the macro context keeps them from the build before.
+		// Each is checked against its file in any case.
+		var cache = kept != null && kept.key == key && kept.path == recordsCache ? kept.files : readRecords(recordsCache, key);
+		var changed = changedFiles();
+		var fresh = new Map<String, FileRecords>();
+		var stamps = new Map<String, Stamp>();
+		var dirty = false;
+		var read = 0;
+		var inits:Array<Field> = [];
+		for (t in types)
+			switch (t) {
+				case TClassDecl(_.get() => c) if (!c.isInterface && !c.isExtern):
+					var file = fileOf(c.pos);
+					if (file == null || file.startsWith(stdDir()))
+						continue;
+					var entry = fresh.get(file);
+					if (entry == null) {
+						var stamp = stamps.get(file);
+						if (stamp == null) {
+							var stat = try FileSystem.stat(file) catch (_) null;
+							stamps.set(file, stamp = {file: file, mtime: stat == null ? -1. : stat.mtime.getTime(), size: stat == null ? -1 : stat.size});
+						}
+						var cached = cache.get(file);
+						entry = cached != null && stamp.size >= 0 && !changed.exists(file) && cached.mtime == stamp.mtime && cached.size == stamp.size
+							? cached : {mtime: stamp.mtime, size: stamp.size, classes: new Map()};
+						fresh.set(file, entry);
+					}
+					var name = fullName(c.pack, c.name);
+					var record = entry.classes.get(name);
+					if (record == null) {
+						record = readClass(c, file);
+						entry.classes.set(name, record);
+						dirty = true;
+						read++;
+					}
+					useRecord(c, record, inits);
+				default:
+			}
+		if (!dirty)
+			for (file in cache.keys())
+				if (!fresh.exists(file))
+					dirty = true;
+		if (dirty && recordsCache != null)
+			writeRecords(recordsCache, key, fresh);
+		kept = {key: key, path: recordsCache, files: fresh};
+		if (Context.defined("hotreload_times"))
+			Sys.println('hotreload: reload data: ${Lambda.count(fresh)} files, $read classes read, ${Std.int((haxe.Timer.stamp() - started) * 1000)} ms');
+		sources = null;
+		if (inits.length > 0)
+			Context.defineType({
+				pack: ["hotreload"],
+				name: INITS,
+				pos: Context.currentPos(),
+				meta: [{name: ":keep", pos: Context.currentPos()}, {name: ":noCompletion", pos: Context.currentPos()}],
+				kind: TDClass(),
+				fields: inits,
+			});
+	}
+
+	/**
+		Reads the records kept between builds (`collect`).
+
+		They are kept as lines, which the macro interpreter reads and writes several times
+		faster than JSON: `F` a file (its path, modification time and size), `C` one of its
+		classes (its name, JS name and fields whose initializers are taken), `H` where the
+		class has `@:hot`, and `L` a line `attach` adds to it.
+
+		@return  The records, or none when there are none for this key.
+	**/
+	static function readRecords(path:String, key:String):Map<String, FileRecords> {
+		var files = new Map<String, FileRecords>();
+		var text = path == null ? null : try sys.io.File.getContent(path) catch (_) null;
+		if (text == null)
+			return files;
+		var lines = text.split("\n");
+		if (lines[0] != 'hotreload-classes $key')
+			return files;
+		var file:FileRecords = null;
+		var record:ClassRecord = null;
+		for (i in 1...lines.length) {
+			var line = lines[i];
+			switch (line.charAt(0)) {
+				case "F":
+					var parts = line.split("\t");
+					file = {mtime: Std.parseFloat(parts[2]), size: Std.parseInt(parts[3]), classes: new Map()};
+					files.set(parts[1], file);
+				case "C" if (file != null):
+					var parts = line.split("\t");
+					record = {js: parts[2], lines: [], inits: parts[3] == "" ? [] : parts[3].split(","), hot: []};
+					file.classes.set(parts[1], record);
+				case "H" if (record != null):
+					var parts = line.split("\t");
+					record.hot.push({min: Std.parseInt(parts[1]), max: Std.parseInt(parts[2]), file: parts.slice(3).join("\t")});
+				case "L" if (record != null):
+					record.lines.push(line.substr(2));
+				default:
+			}
+		}
+		return files;
+	}
+
+	/** Writes the records to keep between builds (`readRecords`). **/
+	static function writeRecords(path:String, key:String, files:Map<String, FileRecords>) {
+		var out = new StringBuf();
+		out.add('hotreload-classes $key\n');
+		for (name => file in files) {
+			out.add('F\t$name\t${file.mtime}\t${file.size}\n');
+			for (cls => record in file.classes) {
+				out.add('C\t$cls\t${record.js}\t${record.inits.join(",")}\n');
+				for (h in record.hot)
+					out.add('H\t${h.min}\t${h.max}\t${h.file}\n');
+				for (line in record.lines)
+					out.add('L\t$line\n');
+			}
+		}
+		try {
+			if (!FileSystem.exists(Path.directory(path)))
+				FileSystem.createDirectory(Path.directory(path));
+			sys.io.File.saveContent(path, out.toString());
+		} catch (_) {}
+	}
+
+	/**
+		Returns what the records depend on besides the files: the format, the main class and the
+		defines (a file's code depends on its `#if`s). The dev server's own defines are left out.
+	**/
+	static function recordsKey():String {
+		var defines = [for (k => v in Context.getDefines()) if (!k.startsWith("hotreload")) '$k=$v'];
+		defines.sort(Reflect.compare);
+		return haxe.crypto.Md5.encode('$RECORDS_FORMAT\n$mainClass\n${defines.join("\n")}');
+	}
+
+	/** Adds a class's record to the output's attachments, and its field initializers to `inits`. **/
+	static function useRecord(c:ClassType, record:ClassRecord, inits:Array<Field>) {
+		if (mode == Js)
+			for (p in record.hot)
+				Context.warning("hotreload: @:hot is deprecated: every static is kept now. "
+					+ "Remove it, or use @:resetOnHotReload to reset a static on every reload.", Context.makePosition(p));
+		var add = record.lines.copy();
+		if (record.inits.length > 0) {
+			var sets = [];
+			var fields = c.fields.get();
+			for (name in record.inits) {
+				var field = fields.find(f -> f.name == name);
+				var typed = field == null ? null : field.expr();
+				if (typed != null) {
+					var value = Context.storeTypedExpr(typed);
+					sets.push(macro if (!std.Reflect.hasField(o, $v{name})) std.Reflect.setField(o, $v{name}, $value));
+				}
+			}
+			if (sets.length > 0) {
+				var fn = "i" + inits.length;
+				inits.push({
+					name: fn,
+					access: [APublic, AStatic],
+					kind: FFun({args: [{name: "o", type: macro:Dynamic}], ret: macro:Void, expr: macro $b{sets}}),
+					pos: c.pos,
+				});
+				// Not enumerable, as a method is, so it is not taken for one of the object's fields.
+				var initName = "__hot_init_" + fullName(c.pack, c.name).replace(".", "_");
+				add.push('Object.defineProperty(${record.js}.prototype, ${haxe.Json.stringify(initName)}, {value: function() { ${flatPath(["hotreload", INITS])}.$fn(this); }, writable: true, configurable: true});');
+			}
+		}
+		if (add.length > 0)
+			attachments.set(record.js, add);
+	}
+
+	/** Reads one class's record (`collect`), from its fields' declarations. **/
+	static function readClass(c:ClassType, file:String):ClassRecord {
+		var className = fullName(c.pack, c.name);
+		var js = jsName(c);
+		var abstractImpl = c.kind.match(KAbstractImpl(_));
+		var own = file.startsWith(ownDir());
+		var main = mainClass != null && className == mainClass;
+		var statics:Array<String> = [];
+		var hooks:Array<String> = [];
+		var hot:Array<{file:String, min:Int, max:Int}> = [];
+		var initNames:Array<String> = [];
+		var code = new CodeInfo();
+		var fields = [for (f in c.statics.get()) {field: f, isStatic: true}].concat([for (f in c.fields.get()) {field: f, isStatic: false}]);
+		if (c.constructor != null)
+			fields.push({field: c.constructor.get(), isStatic: false});
+		// In the order they are written, so the records and their messages are too.
+		fields.sort((a, b) -> Context.getPosInfos(a.field.pos).min - Context.getPosInfos(b.field.pos).min);
+		for (entry in fields) {
+			var f = entry.field;
+			var hook = f.meta.extract(":beforeHotReload").concat(f.meta.extract(":afterHotReload"))[0];
+			var reset = f.meta.has(":resetOnHotReload");
+			if (hook != null || reset)
+				checkMeta(f, entry.isStatic, hook, reset);
+			for (m in f.meta.extract(":hot"))
+				hot.push(Context.getPosInfos(m.pos));
+			switch (f.kind) {
+				case FMethod(MethMacro):
+				case FMethod(_):
+					var d = declaration(f, true);
+					if (d != null && d.code != null)
+						code.method(f.name, d.code, entry.isStatic, entry.isStatic && main);
+					if (hook != null)
+						hooks.push('[${hook.name == ":afterHotReload"}, ${haxe.Json.stringify(className + "." + f.name)}, ${haxe.Json.stringify(f.name)}]');
+				case FVar(read, _) if (hasStorage(f)):
+					var d = declaration(f, false);
+					var init = d == null ? null : d.code;
+					var type = d == null ? null : d.type;
+					if (entry.isStatic) {
+						// A static's type and first value, as written, which a reload compares
+						// (JsSwap). A static whose first value was edited starts over from the new
+						// one. A static whose type changed keeps its value when the value is still
+						// the same kind.
+						var info = [];
+						if (type != null)
+							info.push('"type":${haxe.Json.stringify(type)}');
+						if (init != null) {
+							info.push('"init":${haxe.Json.stringify(init.valueHash())}');
+							info.push('"text":${haxe.Json.stringify(init.shortText())}');
+						}
+						if (reset)
+							info.push('"reset":true');
+						if (info.length > 0)
+							statics.push('${haxe.Json.stringify(f.name)}:{${info.join(",")}}');
+					} else {
+						code.field(f.name, init, type == null ? "" : type);
+						if (init != null && (read == AccNormal || read == AccNo) && !abstractImpl)
+							initNames.push(f.name);
+					}
+				default:
+			}
+		}
+		var lines = [];
+		if (statics.length > 0)
+			lines.push('$js.__hot_statics__ = {${statics.join(",")}};');
+		if (hooks.length > 0)
+			lines.push('$js.__hot_hooks__ = [${hooks.join(",")}];');
+		// Haxe leaves an abstract's implementation out of $hxClasses, where a swap finds a
+		// bundle's classes. It is added under the abstract's name, so its statics are kept.
+		if (abstractImpl && !own) {
+			var a = switch (c.kind) {
+				case KAbstractImpl(a): a.get();
+				default: null;
+			}
+			lines.push("$hxClasses[" + haxe.Json.stringify(fullName(a.pack, a.name)) + "] = " + js + ";");
+		}
+		if (!abstractImpl && !own) {
+			var info = code.json();
+			if (info != null)
+				lines.push('$js.__hot_code__ = $info;');
+		}
+		return {js: js, lines: lines, inits: initNames, hot: hot};
+	}
+
+	/**
+		Adds the reload data (`collect`) and the late-bound static functions (`findStaticValues`) to
+		the output, each on its class's closing line, so no line moves for the source map.
+
+		A class the output does not have (removed as dead code) gets nothing. A static function
+		passed as a value whose class is not found is reported.
+	**/
+	static function attach(text:String):String {
+		var lines = attachments == null ? new Map<String, Array<String>>() : [for (k => v in attachments) k => v.copy()];
+		if (staticValues != null)
+			for (name => entry in staticValues) {
+				var names = [for (n in entry.names.keys()) n];
+				names.sort(Reflect.compare);
+				var line = 'for (const k of ${haxe.Json.stringify(names)}) { const f = $name[k], w = function() { return w.__hot_impl__.apply(this,arguments); }; w.__hot_impl__ = f; $name[k] = w; }';
+				if (!lines.exists(name))
+					lines.set(name, []);
+				lines.get(name).push(line);
+			}
+		if (!lines.keys().hasNext())
+			return text;
+		// Each class's closing line, found in one pass: `class Name ` at a line's start, then
+		// the next `}` at a line's start.
+		var inserts:Array<{at:Int, line:String}> = [];
+		var found = new Map<String, Bool>();
+		var i = text.indexOf("\nclass ");
+		while (i >= 0) {
+			var nameStart = i + 7;
+			var nameEnd = text.indexOf(" ", nameStart);
+			var close = text.indexOf("\n}", nameStart);
+			if (nameEnd < 0 || close < 0)
+				break;
+			var name = text.substring(nameStart, nameEnd);
+			var add = lines.get(name);
+			if (add != null && !found.exists(name)) {
+				found.set(name, true);
+				var at = close + 2;
+				var line = " " + add.join(" ");
+				if (text.substr(at, line.length) != line)
+					inserts.push({at: at, line: line});
+			}
+			i = text.indexOf("\nclass ", close + 2);
+		}
+		if (staticValues != null)
+			for (name => entry in staticValues)
+				if (!found.exists(name)) {
+					var names = [for (n in entry.names.keys()) n];
+					names.sort(Reflect.compare);
+					for (n in names)
+						Context.warning('hotreload: ${entry.cls}.$n passed as a value keeps its old code after a reload ($name not found in the output); call it from a lambda, x -> $n(x)', entry.names.get(n));
+				}
+		if (inserts.length == 0)
+			return text;
+		var out = new StringBuf();
+		var from = 0;
+		for (ins in inserts) {
+			out.addSub(text, from, ins.at - from);
+			out.add(ins.line);
+			from = ins.at;
+		}
+		out.addSub(text, from);
+		return out.toString();
 	}
 
 	/**
 		Checks that the reload metadata is on a field it applies to.
 
 		A hook (`@:beforeHotReload`, `@:afterHotReload`) must be a static function with no
-		parameters. `@:resetOnHotReload` must be on a static var that holds a value. `@:hot`,
-		which kept a static on the hxcpp branch, does nothing, since every static is kept. It is
-		warned about where it is written.
+		parameters. `@:resetOnHotReload` must be on a static var that holds a value.
 	**/
-	static function checkMeta(field:Field, hook:MetadataEntry, reset:Bool) {
-		if (!field.access.contains(AStatic))
+	static function checkMeta(field:ClassField, isStatic:Bool, hook:MetadataEntry, reset:Bool) {
+		if (!isStatic)
 			Context.error("the reload hooks and @:resetOnHotReload are for statics: an instance is carried across a reload with its fields",
 				field.pos);
 		if (hook != null) {
-			var fn = switch (field.kind) {
-				case FFun(f): f;
+			switch (field.kind) {
+				case FMethod(_):
 				default: Context.error('@${hook.name}: a static function', field.pos);
 			}
-			if (fn.args.length > 0)
-				Context.error('@${hook.name}: a function with no parameters', field.pos);
+			switch (field.type.follow()) {
+				case TFun(args, _) if (args.length > 0):
+					Context.error('@${hook.name}: a function with no parameters', field.pos);
+				default:
+			}
 		}
-		if (reset && (field.kind.match(FFun(_)) || field.access.contains(AInline) || !hasStorage(field)))
+		if (reset && !hasStorage(field))
 			Context.error("@:resetOnHotReload: a static var that holds a value", field.pos);
-	}
-
-	/** Returns a first value as written, shortened for a message (`3.0`, `"seven"`, `new Map()`). **/
-	static function shortText(e:Expr):String {
-		var text = ~/\s+/g.replace(e.toString(), " ");
-		return text.length > 40 ? text.substr(0, 37) + "..." : text;
-	}
-
-	/** Adds a class's hooks, its main's guard, its field initializers, and its statics' types and first values. **/
-	static function buildJs(cls:ClassType, fields:Array<Field>, className:String):Array<Field> {
-		var changed = false;
-		var result = [];
-		var extra = [];
-		var statics = [];
-		var code = new CodeInfo();
-		for (field in fields) {
-			code.add(field, isMain(cls));
-			var hook = field.meta.find(m -> m.name == ":beforeHotReload" || m.name == ":afterHotReload");
-			var reset = field.meta.exists(m -> m.name == ":resetOnHotReload");
-			if (hook != null || reset)
-				checkMeta(field, hook, reset);
-			var hot = field.meta.find(m -> m.name == ":hot");
-			if (hot != null && mode == Js)
-				Context.warning("hotreload: @:hot is deprecated: every static is kept now. "
-					+ "Remove it, or use @:resetOnHotReload to reset a static on every reload.", hot.pos);
-			// A static's type and first value, as written, which a reload compares (JsSwap). A
-			// static whose first value was edited starts over from the new one. A static whose
-			// type changed keeps its value when the value is still the same kind. (A property
-			// with no storage, `(get, never)`, holds no value, so there is nothing to keep.)
-			if (field.access.contains(AStatic) && !field.access.contains(AInline))
-				switch (field.kind) {
-					case FVar(t, e) | FProp(_, _, t, e) if (hasStorage(field)):
-						var info:Array<ObjectField> = [];
-						if (t != null)
-							info.push({field: "type", expr: macro $v{t.toString()}});
-						if (e != null) {
-							info.push({field: "init", expr: macro $v{haxe.crypto.Md5.encode(e.toString())}});
-							info.push({field: "text", expr: macro $v{shortText(e)}});
-						}
-						if (reset)
-							info.push({field: "reset", expr: macro true});
-						if (info.length > 0)
-							statics.push({field: field.name, expr: {expr: EObjectDecl(info), pos: field.pos}});
-					default:
-				}
-			if (hook != null) {
-				var after = hook.name == ":afterHotReload";
-				var name = field.name;
-				extra.push(staticVar('__hot_hook_$name', macro:Bool, macro hotreload.Hooks.add($v{after}, $v{className + "." + name}, $i{name}), field.pos));
-				changed = true;
-			} else if (field.name == "main" && field.access.contains(AStatic) && isMain(cls)) {
-				switch (field.kind) {
-					case FFun(f):
-						// A reloaded bundle's classes replace the running ones. Its main must not
-						// start the program a second time.
-						f.expr = macro {
-							if (hotreload.Reloader.isReload())
-								return;
-							${f.expr};
-						}
-						changed = true;
-					default:
-				}
-			}
-			result.push(field);
-		}
-		var file = fileOf(cls.pos);
-		var abstractImpl = cls.kind.match(KAbstractImpl(_)) || Context.getLocalType().match(TAbstract(_, _));
-		var ours = !cls.isInterface && !cls.isExtern && file != null && !file.startsWith(stdDir());
-		if (statics.length > 0 && ours) {
-			extra.push(staticVar("__hot_statics__", macro:Dynamic, {expr: EObjectDecl(statics), pos: cls.pos}, cls.pos));
-			changed = true;
-		}
-		// Haxe leaves an abstract's implementation out of $hxClasses, where a swap finds a
-		// bundle's classes. It is added under the abstract's name, so its statics are kept.
-		if (abstractImpl && ours && cls.kind.match(KAbstractImpl(_)) && !file.startsWith(ownDir())) {
-			var a = switch (cls.kind) {
-				case KAbstractImpl(a): a.get();
-				default: null;
-			}
-			var register = "$hxClasses[" + haxe.Json.stringify(fullName(a.pack, a.name)) + "] = " + jsName(cls);
-			extra.push(staticVar("__hot_class__", macro:Dynamic, macro js.Syntax.code($v{register}), cls.pos));
-			changed = true;
-		}
-		if (ours && !abstractImpl) {
-			var info = code.expr(cls.pos);
-			if (info != null && !file.startsWith(ownDir())) {
-				extra.push(staticVar("__hot_code__", macro:Dynamic, info, cls.pos));
-				changed = true;
-			}
-			var init = jsFieldInitializer(className, fields);
-			if (init != null) {
-				extra.push(init);
-				changed = true;
-			}
-		}
-		return changed ? result.concat(extra) : null;
-	}
-
-	/**
-		Returns a JS class's field initializer function, for an object a reload carries over.
-
-		Each field the object does not have (a new one) starts from its initializer.
-
-		@return  The function, or null if no field has an initializer.
-	**/
-	static function jsFieldInitializer(className:String, fields:Array<Field>):Field {
-		var inits = [];
-		for (f in fields) {
-			if (f.access.contains(AStatic))
-				continue;
-			var e = switch (f.kind) {
-				case FVar(_, e) if (e != null): e;
-				case FProp("default" | "null", "default" | "null" | "never", _, e) if (e != null): e;
-				default: null;
-			}
-			if (e != null) {
-				var name = f.name;
-				// A final field cannot be assigned outside its constructor, but it can be set.
-				var set = f.access.contains(AFinal) ? macro std.Reflect.setField(this, $v{name}, $e) : macro this.$name = $e;
-				inits.push(macro if (!std.Reflect.hasField(this, $v{name})) $set);
-			}
-		}
-		if (inits.length == 0)
-			return null;
-		return {
-			name: "__hot_init_" + className.replace(".", "_"),
-			access: [APublic],
-			meta: [{name: ":keep", pos: Context.currentPos()}, {name: ":noCompletion", pos: Context.currentPos()}],
-			kind: FFun({args: [], ret: macro:Void, expr: macro $b{inits}}),
-			pos: Context.currentPos(),
-		};
 	}
 
 	/**
@@ -670,25 +890,159 @@ class Builder {
 
 		A var holds one. A property holds one when either side is `default` or `null`, or when
 		it has `@:isVar`. A property such as `(get, never)` or `(get, set)` holds none. Its value
-		comes from its accessors.
+		comes from its accessors. An inline var is a constant, with nothing to keep.
 	**/
-	public static function hasStorage(field:Field):Bool {
+	static function hasStorage(field:ClassField):Bool {
 		return switch (field.kind) {
-			case FVar(_, _): true;
-			case FProp(get, set, _, _):
-				get == "default" || get == "null" || set == "default" || set == "null" || field.meta.exists(m -> m.name == ":isVar");
+			case FVar(AccInline, _): false;
+			case FVar(read, write):
+				read == AccNormal || read == AccNo || write == AccNormal || write == AccNo || write == AccCtor || field.meta.has(":isVar");
 			default: false;
 		}
 	}
 
-	static function staticVar(name:String, t:ComplexType, e:Expr, pos:Position):Field {
-		return {
-			name: name,
-			access: [AStatic, APrivate],
-			meta: [{name: ":keep", pos: pos}, {name: ":noCompletion", pos: pos}],
-			kind: FVar(t, e),
-			pos: pos,
-		};
+	/** The source files `declaration` read this build, by the name the compiler gives each. **/
+	static var sources:Map<String, Null<SourceFile>>;
+
+	/**
+		Returns a field's declaration as written: a method's body, or a var's first value and type.
+
+		The code is read from the field's declaration in the source, so it is the code as the
+		file has it, whatever a macro or the compiler made of it since. (The typed code of a
+		module a compilation server kept has been processed further: its constructor holds the
+		field initializers.) The declaration is parsed as an expression once its modifiers are left
+		out (`function name(...) {...}`, `var name:T = e`), and printed again, so an edit to its
+		layout or its comments is not taken for one to the code.
+
+		@param f  The field.
+		@param method  True for a method, false for a var or property.
+		@return  The declaration, or null when the field has none as written (a constructor the
+			compiler made, a field a macro made from nothing).
+	**/
+	static function declaration(f:ClassField, method:Bool):Null<{code:Null<Written>, type:Null<String>}> {
+		var p = Context.getPosInfos(f.pos);
+		if (p.file == null || p.file == "" || p.max <= p.min)
+			return null;
+		var file = sources.get(p.file);
+		if (file == null && !sources.exists(p.file)) {
+			var text = try sys.io.File.getContent(Path.normalize(FileSystem.absolutePath(p.file))) catch (_) null;
+			file = text == null ? null : new SourceFile(p.file, text);
+			sources.set(p.file, file);
+		}
+		if (file == null || p.max > file.text.length)
+			return null;
+		var start = declarationStart(file.text, p.min, p.max, method);
+		if (start < 0)
+			return null;
+		var text = file.text.substring(start, p.max);
+		if (method) {
+			// A function named `new` is no expression. The name keeps its length, so the
+			// positions after it stay.
+			if (f.name == "new")
+				text = ~/^function\s+new\b/.map(text, m -> m.matched(0).substr(0, m.matched(0).length - 3) + "_nw");
+		} else {
+			// A property's accessors are no part of an expression (`var x(get, null):T = e`).
+			text = ~/^((?:var|final)\s+[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)/.replace(text, "$1");
+			// Nor is the declaration's closing `;`.
+			text = ~/;\s*$/.replace(text, "");
+		}
+		// Parsed inline, its positions are the code's own (Context.parse gives each part the
+		// whole's), counted from the start of the declaration, since it is parsed from 0.
+		var parsed = try Context.parseInlineString(text, Context.makePosition({file: p.file, min: 0, max: 0})) catch (_) null;
+		return switch (parsed == null ? null : parsed.expr) {
+			case EFunction(_, fn) if (method):
+				{code: fn.expr == null ? null : new Written(fn.expr, file, start), type: null};
+			case EVars([v]) if (!method):
+				{code: v.expr == null ? null : new Written(v.expr, file, start), type: v.type == null ? null : v.type.toString()};
+			default: null;
+		}
+	}
+
+	/**
+		Returns where a declaration's `function`, `var` or `final` is, past its metadata and modifiers.
+
+		@return  The position, or -1 when the text there is no such declaration.
+	**/
+	static function declarationStart(source:String, min:Int, max:Int, method:Bool):Int {
+		var i = min;
+		inline function code(at:Int)
+			return at < max ? StringTools.fastCodeAt(source, at) : -1;
+		function isWord(c:Int)
+			return c == "_".code || (c >= "a".code && c <= "z".code) || (c >= "A".code && c <= "Z".code) || (c >= "0".code && c <= "9".code);
+		function skipSpace() {
+			while (i < max) {
+				var c = code(i);
+				if (c == " ".code || c == "\t".code || c == "\n".code || c == "\r".code)
+					i++;
+				else if (c == "/".code && code(i + 1) == "/".code)
+					while (i < max && code(i) != "\n".code)
+						i++;
+				else if (c == "/".code && code(i + 1) == "*".code) {
+					i += 2;
+					while (i < max && !(code(i) == "*".code && code(i + 1) == "/".code))
+						i++;
+					i += 2;
+				} else
+					break;
+			}
+		}
+		while (i < max) {
+			skipSpace();
+			var c = code(i);
+			if (c == "@".code) {
+				// Metadata, with its arguments.
+				i++;
+				while (i < max && (isWord(code(i)) || code(i) == ":".code || code(i) == ".".code))
+					i++;
+				if (code(i) == "(".code) {
+					var depth = 0;
+					var quote = -1;
+					while (i < max) {
+						var d = code(i);
+						if (quote >= 0) {
+							if (d == "\\".code)
+								i++;
+							else if (d == quote)
+								quote = -1;
+						} else if (d == "\"".code || d == "'".code)
+							quote = d;
+						else if (d == "(".code)
+							depth++;
+						else if (d == ")".code && --depth == 0) {
+							i++;
+							break;
+						}
+						i++;
+					}
+				}
+				continue;
+			}
+			var wordStart = i;
+			while (i < max && isWord(code(i)))
+				i++;
+			var word = source.substring(wordStart, i);
+			switch (word) {
+				case "function" if (method):
+					return wordStart;
+				case "var" if (!method):
+					return wordStart;
+				case "final":
+					// A final var, or a modifier before `function` or `var`.
+					var save = i;
+					skipSpace();
+					var next = i;
+					while (i < max && isWord(code(i)))
+						i++;
+					var after = source.substring(next, i);
+					i = save;
+					if (after != "function" && after != "var")
+						return method ? -1 : wordStart;
+				case "public" | "private" | "static" | "override" | "inline" | "dynamic" | "extern" | "overload" | "macro" | "abstract":
+				default:
+					return -1;
+			}
+		}
+		return -1;
 	}
 
 	static var std:String;
@@ -716,10 +1070,6 @@ class Builder {
 		return own;
 	}
 
-	static function isMain(cls:ClassType):Bool {
-		return mainClass != null && Context.getLocalModule() == mainClass;
-	}
-
 	static function fullName(pack:Array<String>, name:String):String {
 		return pack.length == 0 ? name : pack.join(".") + "." + name;
 	}
@@ -728,7 +1078,33 @@ class Builder {
 		var file = Context.getPosInfos(pos).file;
 		if (file == null || file == "" || file.startsWith("?"))
 			return null;
-		return Path.normalize(FileSystem.absolutePath(file));
+		if (fileNames == null)
+			fileNames = [];
+		var path = fileNames.get(file);
+		if (path == null)
+			fileNames.set(file, path = Path.normalize(FileSystem.absolutePath(file)));
+		return path;
+	}
+
+	/** Each file's absolute path, by the name the compiler gives it, this build (`fileOf`). **/
+	static var fileNames:Map<String, String>;
+
+	/**
+		Returns the files the dev server says changed since its last build (`-D
+		hotreload_invalidate`), by their absolute paths.
+
+		A file is taken for changed when it is listed, as well as when its size or modification
+		time changed: two edits within a second can leave both as they were.
+	**/
+	static function changedFiles():Map<String, Bool> {
+		var changed = new Map<String, Bool>();
+		if (Context.defined("hotreload_invalidate")) {
+			var list = try sys.io.File.getContent(Context.definedValue("hotreload_invalidate")) catch (_) "";
+			for (f in list.split("\n"))
+				if (f != "")
+					changed.set(Path.normalize(FileSystem.absolutePath(f)), true);
+		}
+		return changed;
 	}
 
 	static function absolute(cwd:String, path:String):String {
@@ -738,85 +1114,109 @@ class Builder {
 }
 
 #if macro
-/**
-	Represents a class's code as written, for a reload to compare (`JsSwap.compareCode`).
+/** Represents a source file that `Builder.declaration` read. **/
+private class SourceFile {
+	/** The file's name, as the compiler gives it. **/
+	public var name(default, null):String;
 
-	Holds hashes of the main function, the constructor, each instance field's initializer and
-	each method's closures, and each instance field's declared type. The hash of a closure, a main or a constructor leaves out the
-	closures inside it. An edit is therefore reported once, at the closure where it was made.
-**/
-private class CodeInfo {
-	var main:String;
-	var ctor:String;
-	var fields:Array<ObjectField> = [];
-	var closures:Array<ObjectField> = [];
+	public var text(default, null):String;
 
-	public function new() {}
+	var lineStarts:Array<Int>;
 
-	/**
-		Records a field's code.
+	public function new(name:String, text:String) {
+		this.name = name;
+		this.text = text;
+	}
 
-		@param field  The field, before the build changes it.
-		@param mainClass  True when the field's class is the main class.
-	**/
-	public function add(field:Field, mainClass:Bool) {
-		var isStatic = field.access.contains(AStatic);
-		switch (field.kind) {
-			case FFun(f) if (f.expr != null):
-				if (field.name == "new")
-					ctor = hash(f.expr);
-				else if (field.name == "main" && isStatic && mainClass)
-					main = hash(f.expr);
-				var found = [];
-				closuresIn(f.expr, found);
-				if (found.length > 0)
-					closures.push({field: field.name, expr: macro $a{found}});
-			case FVar(t, e) | FProp(_, _, t, e) if (!isStatic && Builder.hasStorage(field)):
-				var info = macro {init: $v{e == null ? "" : hash(e)}, type: $v{t == null ? "" : t.toString()}};
-				fields.push({field: field.name, expr: info});
-			default:
+	/** Returns the line (from 1) of a position in the file. **/
+	public function lineOf(at:Int):Int {
+		if (lineStarts == null) {
+			lineStarts = [0];
+			for (i in 0...text.length)
+				if (StringTools.fastCodeAt(text, i) == "\n".code)
+					lineStarts.push(i + 1);
 		}
+		var lo = 0, hi = lineStarts.length - 1;
+		while (lo < hi) {
+			var mid = (lo + hi + 1) >> 1;
+			if (lineStarts[mid] <= at)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+		return lo + 1;
+	}
+}
+
+/**
+	Represents a field's code as written (`Builder.declaration`): a method's body, or a var's
+	first value. What a reload compares is worked out from it when first asked for.
+**/
+private class Written {
+	var expr:Expr;
+	var file:SourceFile;
+	var offset:Int;
+	var hash:String;
+	var closureList:Array<String>;
+	var printed:String;
+
+	public function new(expr:Expr, file:SourceFile, offset:Int) {
+		this.expr = expr;
+		this.file = file;
+		this.offset = offset;
 	}
 
-	/**
-		Returns the class's `__hot_code__` value.
-
-		@param pos  The class's position.
-		@return  The value, or null when the class has nothing to compare.
-	**/
-	public function expr(pos:Position):Expr {
-		if (main == null && ctor == null && fields.length == 0 && closures.length == 0)
-			return null;
-		var info:Array<ObjectField> = [];
-		if (main != null)
-			info.push({field: "main", expr: macro $v{main}});
-		if (ctor != null)
-			info.push({field: "ctor", expr: macro $v{ctor}});
-		info.push({field: "fields", expr: {expr: EObjectDecl(fields), pos: pos}});
-		info.push({field: "closures", expr: {expr: EObjectDecl(closures), pos: pos}});
-		return {expr: EObjectDecl(info), pos: pos};
+	/** Returns the code's hash, with the closures inside it left out. **/
+	public function codeHash():String {
+		if (hash == null)
+			hash = exprHash(expr);
+		return hash;
 	}
 
-	/** Adds each closure in an expression, with its hash and its position, to a list. **/
-	static function closuresIn(e:Expr, found:Array<Expr>) {
+	/** Returns the hash of a first value, closures included. **/
+	public function valueHash():String
+		return haxe.crypto.Md5.encode(text());
+
+	/** Returns a first value, shortened for a message (`3.0`, `"seven"`, `new Map()`). **/
+	public function shortText():String {
+		var t = ~/\s+/g.replace(text(), " ");
+		return t.length > 40 ? t.substr(0, 37) + "..." : t;
+	}
+
+	/** Returns each closure in the code, with its hash and its line, as JSON. **/
+	public function closures():Array<String> {
+		if (closureList == null) {
+			closureList = [];
+			closuresIn(expr);
+		}
+		return closureList;
+	}
+
+	function text():String {
+		if (printed == null)
+			printed = expr.toString();
+		return printed;
+	}
+
+	function closuresIn(e:Expr) {
 		switch (e.expr) {
 			case EFunction(kind, f) if (f.expr != null):
 				var whole = {expr: EFunction(kind, {args: f.args, ret: f.ret, params: f.params, expr: f.expr}), pos: e.pos};
-				var loc = haxe.macro.PositionTools.toLocation(e.pos);
-				found.push(macro {hash: $v{hash(whole, true)}, at: $v{loc.file.toString() + ":" + loc.range.start.line}});
-				closuresIn(f.expr, found);
+				var line = file.lineOf(offset + haxe.macro.Context.getPosInfos(e.pos).min);
+				closureList.push('{"hash":${haxe.Json.stringify(exprHash(whole, true))},"at":${haxe.Json.stringify(file.name + ":" + line)}}');
+				closuresIn(f.expr);
 			default:
-				e.iter(x -> closuresIn(x, found));
+				e.iter(closuresIn);
 		}
 	}
 
 	/**
-		Returns an expression's hash, as written, with the closures inside it left out.
+		Returns an expression's hash, with the closures inside it left out.
 
 		@param e  The expression.
 		@param self  Optional. True when `e` is the closure being hashed, whose own body is kept.
 	**/
-	static function hash(e:Expr, self = false):String {
+	static function exprHash(e:Expr, self = false):String {
 		function strip(x:Expr):Expr
 			return switch (x.expr) {
 				case EFunction(_, _): macro __closure__;
@@ -827,6 +1227,70 @@ private class CodeInfo {
 			default: strip(e);
 		}
 		return haxe.crypto.Md5.encode(stripped.toString());
+	}
+}
+
+/**
+	Represents a class's code as written, for a reload to compare (`JsSwap.compareCode`).
+
+	Holds hashes of the main function, the constructor, each instance field's initializer and
+	each method's closures, and each instance field's type. The hash of a closure, a main or a
+	constructor leaves out the closures inside it. An edit is therefore reported once, at the
+	closure where it was made.
+**/
+private class CodeInfo {
+	var main:String;
+	var ctor:String;
+	var fields:Array<String> = [];
+	var closures:Array<String> = [];
+
+	public function new() {}
+
+	/**
+		Records a method's code.
+
+		@param name  The method's name (`new` for the constructor).
+		@param body  Its body as written.
+		@param isStatic  True for a static function.
+		@param mainClass  True when the method's class is the main class.
+	**/
+	public function method(name:String, body:Written, isStatic:Bool, mainClass:Bool) {
+		if (name == "new" && !isStatic)
+			ctor = body.codeHash();
+		else if (name == "main" && isStatic && mainClass)
+			main = body.codeHash();
+		var found = body.closures();
+		if (found.length > 0)
+			closures.push('${haxe.Json.stringify(name)}:[${found.join(",")}]');
+	}
+
+	/**
+		Records an instance field that holds a value.
+
+		@param name  The field's name.
+		@param init  Its initializer as written, or null when it has none.
+		@param type  Its type.
+	**/
+	public function field(name:String, init:Null<Written>, type:String) {
+		fields.push('${haxe.Json.stringify(name)}:{"init":${haxe.Json.stringify(init == null ? "" : init.codeHash())},"type":${haxe.Json.stringify(type)}}');
+	}
+
+	/**
+		Returns the class's `__hot_code__` value, as JSON.
+
+		@return  The value, or null when the class has nothing to compare.
+	**/
+	public function json():String {
+		if (main == null && ctor == null && fields.length == 0 && closures.length == 0)
+			return null;
+		var info = [];
+		if (main != null)
+			info.push('"main":${haxe.Json.stringify(main)}');
+		if (ctor != null)
+			info.push('"ctor":${haxe.Json.stringify(ctor)}');
+		info.push('"fields":{${fields.join(",")}}');
+		info.push('"closures":{${closures.join(",")}}');
+		return '{${info.join(",")}}';
 	}
 }
 #end

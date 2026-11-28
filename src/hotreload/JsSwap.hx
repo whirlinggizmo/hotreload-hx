@@ -280,7 +280,7 @@ class JsSwap {
 					if (Syntax.code("typeof {0}[{1}] == 'function'", n, key)) {
 						var was:Dynamic = Reflect.field(o, key);
 						if (was.__hot_impl__ != null) {
-							// A static function passed as a value (Builder.lateStatics) stays the
+							// A static function passed as a value (Builder.attach) stays the
 							// same function, as the new code's, so the new code can remove it.
 							var now:Dynamic = Reflect.field(n, key);
 							was.__hot_impl__ = now.__hot_impl__ != null ? now.__hot_impl__ : now;
