@@ -22,15 +22,18 @@ import js.Syntax;
 	   (`onFrame = Guest.frame`) becomes the new code's.
 	3. The objects the statics hold are carried over. The walk covers arrays, maps and plain
 	   objects. An object of an old class receives the new class's prototype, in place. It
-	   stays the same object, so every reference to it stays valid. Its new fields receive
-	   their initializers. An enum value is made again from the new enum, by its constructor's
+	   stays the same object, so every reference to it stays valid. A renamed field's value
+	   moves to the new name, a field still at an edited literal initializer takes the new
+	   value (compareCode), and its new fields receive their initializers (migrate). An object
+	   the walk does not reach is switched over the same way on the first call of one of its
+	   methods. An enum value is made again from the new enum, by its constructor's
 	   name. A constant with no arguments is already the new enum's, the same object. The new
 	   bundle took the running bundle's constants as it loaded (adoptEnums).
 	4. The old classes forward to the new ones. Their statics read and write the new classes'
 	   statics. Their methods are the new code's. The first bundle's classes are re-pointed on
 	   every swap too. The main class, and anything else from before the first reload, calls
 	   through them, and a copied method would stay the second bundle's. Old code still around
-	   (a callback, an object the walk did not reach) runs the new code, on the same state.
+	   (a callback) runs the new code, on the same state.
 	   A bound method made before the reload (`addEventListener(CLICK, onClick)`) runs the new
 	   code too. A hot build's `$bind` looks its method up on each call, and each old method
 	   leads to its new one. A static function passed as a value
@@ -300,6 +303,27 @@ class JsSwap {
 		// removes the listener added before the reload.
 		Syntax.code("for (const [o, n] of {0}) { o.__hot_next__ = n; if (o.__id__ != null && n.__id__ == null) n.__id__ = o.__id__; }", functions);
 
+		// What the edits to each class move on the objects made before (compareCode), by name.
+		var changes:Dynamic = {};
+		for (p in pairs)
+			if (p.carry) {
+				var moved = compareCode(p.name, Reflect.field(p.o, "__hot_code__"), Reflect.field(p.n, "__hot_code__"), old.enums, neu.enums);
+				if (moved != null)
+					Reflect.setField(changes, p.name, moved);
+			}
+
+		// Each old prototype leads to its new one, with what this reload moves. An object made
+		// before is switched over by following them (migrate): by the walk below, or else on the
+		// first call of one of its methods. The first bundle's prototypes lead past the bundles in
+		// between, with what each of them moved. A link leads to the next bundle's prototype, so
+		// a bundle in between stays in memory while an object of it has not been switched over.
+		// A reload that moved nothing adds no step.
+		var moved = Reflect.fields(changes).length > 0;
+		for (p in pairs)
+			if (p.o.prototype != null && p.n.prototype != null)
+				Syntax.code("{ Object.defineProperty({1}, '__hot_class__', {value: {3}, configurable: true}); const was = Object.prototype.hasOwnProperty.call({0}, '__hot_link__') ? {0}.__hot_link__ : null; const steps = was ? was.steps : []; Object.defineProperty({0}, '__hot_link__', {value: {next: {1}, steps: {4} ? steps.concat([{2}]) : steps}, writable: true, configurable: true}); }",
+					p.o.prototype, p.n.prototype, changes, p.name, moved);
+
 		// The statics' values, and what they hold.
 		var walker = new Walker(protos, classes, functions, old.enums, neu.enums, Reflect.field(neu.classes, "haxe.ds.EnumValueMap"));
 		var kept = 0;
@@ -343,10 +367,6 @@ class JsSwap {
 		walker.finish();
 		walker.sortEnumMaps();
 
-		for (p in pairs)
-			if (p.carry)
-				compareCode(p.name, Reflect.field(p.o, "__hot_code__"), Reflect.field(p.n, "__hot_code__"));
-
 		// The old classes forward to the new ones.
 		for (p in pairs) {
 			var n = p.n;
@@ -357,11 +377,12 @@ class JsSwap {
 			for (key in methods(p.o))
 				if (Syntax.code("typeof {0}[{1}] == 'function'", n, key))
 					Syntax.code("Object.defineProperty({0}, {1}, {value: {2}[{1}], writable: true, configurable: true})", p.o, key, n);
+			// An old object's method switches it to the new class first (wrap).
 			if (p.o.prototype != null && n.prototype != null)
 				for (key in methods(p.o.prototype))
 					if (key != "constructor" && Syntax.code("typeof {0}[{1}] == 'function'", n.prototype, key))
-						Syntax.code("Object.defineProperty({0}, {1}, {value: {2}[{1}], writable: true, configurable: true})", p.o.prototype, key,
-							n.prototype);
+						Syntax.code("Object.defineProperty({0}, {1}, {value: {2}, writable: true, configurable: true})", p.o.prototype, key,
+							wrap(key, Reflect.field(n.prototype, key), Reflect.field(p.o.prototype, key)));
 		}
 
 		// Only the current bundle is kept. The old one's code is released once nothing uses it.
@@ -382,15 +403,27 @@ class JsSwap {
 	}
 
 	/**
-		Reports the edits to a class that a reload cannot bring in.
+		Reports the edits to a class that a reload cannot bring in, and returns what it can move
+		on the objects made before.
 
 		The build records each class's code as hashes (`__hot_code__`, Builder's `CodeInfo`).
 		A changed main is reported because it does not run again. A changed constructor is
 		reported because objects made before the reload are not constructed again. A changed
-		field initializer or declared field type is reported because existing objects keep
-		their values. A field removed while another is added is reported as a possible rename,
-		since values are not moved. A changed closure is reported because instances made before
-		the reload keep the old body.
+		declared field type is reported because existing objects keep their values. A changed
+		closure is reported because instances made before the reload keep the old body.
+
+		A changed field initializer is reported too. When both the old and the new one are
+		literals of the same kind, numbers, strings or booleans (`speed = 2.0` to `3.0`), or
+		both constants of the same enum (`mood = Happy` to `Sad`), the objects still at the old
+		value take the new one. An enum constant with no arguments is the same object in every
+		bundle (adoptEnums), so the old one is found by identity. An enum abstract's constant
+		is its value. This is the usual way to tune a value while the program runs, as with
+		a static. Other objects keep their values.
+
+		One field removed while one of the same type and the same initializer (or none) is added
+		is taken for a rename, and the value moves to the new name. An editor's rename gives
+		that. Other removals and additions are reported as a possible
+		rename, since values are not moved.
 
 		Closures are compared per method, as sets of hashes. A closure counts as changed only
 		when as many hashes went as came, so an added closure is not taken for an edit.
@@ -398,30 +431,65 @@ class JsSwap {
 		@param name  The class's full name.
 		@param was  The running code's `__hot_code__`, or null.
 		@param now  The new code's `__hot_code__`, or null.
+		@param oldEnums  The running code's enums, by name.
+		@param newEnums  The new code's enums, by name.
+		@return  What moves (`retunes`, `renames`), for migrate, or null when nothing does.
 	**/
-	static function compareCode(name:String, was:Dynamic, now:Dynamic) {
+	static function compareCode(name:String, was:Dynamic, now:Dynamic, oldEnums:Dynamic, newEnums:Dynamic):Dynamic {
 		if (was == null || now == null)
-			return;
+			return null;
 		if (was.main != null && now.main != null && was.main != now.main)
 			log('main: $name.main changed (not run again); use an @:afterHotReload hook');
 		if (was.ctor != null && now.ctor != null && was.ctor != now.ctor)
 			log('constructor: $name changed (existing objects not constructed again)');
-		var removed = [for (f in Reflect.fields(was.fields)) if (!Reflect.hasField(now.fields, f)) '$name.$f'];
+		var retunes:Array<Dynamic> = [];
+		var renames:Array<Dynamic> = [];
+		var removed = [for (f in Reflect.fields(was.fields)) if (!Reflect.hasField(now.fields, f)) f];
 		var added = [];
 		for (f in Reflect.fields(now.fields)) {
 			var w:Dynamic = Reflect.field(was.fields, f);
 			var n:Dynamic = Reflect.field(now.fields, f);
 			if (w == null) {
-				added.push('$name.$f');
+				added.push(f);
 				continue;
 			}
 			if (w.type != "" && n.type != "" && w.type != n.type)
 				log('field: $name.$f type changed (${w.type} to ${n.type}, existing objects keep their values)');
-			if (n.init != "" && w.init != n.init)
-				log('field: $name.$f initializer changed (existing objects keep their values)');
+			if (n.init != "" && w.init != n.init) {
+				var kind:String = Syntax.code("typeof {0}", w.value);
+				var from:Dynamic = null, to:Dynamic = null, found = false;
+				if (Reflect.hasField(w, "value") && Reflect.hasField(n, "value") && (kind == "number" || kind == "string" || kind == "boolean")
+					&& Syntax.code("typeof {0}", n.value) == kind) {
+					from = w.value;
+					to = n.value;
+					found = true;
+				} else if (w.ctor != null && n.ctor != null && w.enumName == n.enumName) {
+					var before:Dynamic = Reflect.field(oldEnums, w.enumName), after:Dynamic = Reflect.field(newEnums, n.enumName);
+					from = before == null ? null : Reflect.field(before, w.ctor);
+					to = after == null ? null : Reflect.field(after, n.ctor);
+					found = from != null && to != null;
+				}
+				if (found) {
+					var fromText = w.text != null ? w.text : haxe.Json.stringify(from), toText = n.text != null ? n.text : haxe.Json.stringify(to);
+					log('field: $name.$f initializer changed ($fromText to $toText, existing objects at $fromText take $toText)');
+					retunes.push({field: f, from: from, to: to});
+				} else
+					log('field: $name.$f initializer changed (existing objects keep their values)');
+			}
+		}
+		if (removed.length == 1 && added.length == 1) {
+			var w:Dynamic = Reflect.field(was.fields, removed[0]);
+			var n:Dynamic = Reflect.field(now.fields, added[0]);
+			// (By the type Haxe has, so `var mana = 5` to `var energy = 5` is one, and with the same
+			// first value, so a field removed and an unrelated one added is not.)
+			if (w.typed != null && w.typed == n.typed && w.init == n.init) {
+				log('field: $name.${removed[0]} renamed to $name.${added[0]} (values moved)');
+				renames.push({from: removed[0], to: added[0]});
+				removed = added = [];
+			}
 		}
 		if (removed.length > 0 && added.length > 0)
-			log('field: ${removed.join(", ")} removed, ${added.join(", ")} added (values not moved)');
+			log('field: ${[for (f in removed) '$name.$f'].join(", ")} removed, ${[for (f in added) '$name.$f'].join(", ")} added (values not moved)');
 		for (method in Reflect.fields(now.closures)) {
 			var before:Array<Dynamic> = Reflect.field(was.closures, method);
 			if (before == null)
@@ -435,6 +503,65 @@ class JsSwap {
 				for (c in came)
 					log('closure: ${c.at} changed (in $name.$method, ones made before the reload run the old body)');
 		}
+		return retunes.length == 0 && renames.length == 0 ? null : {retunes: retunes, renames: renames};
+	}
+
+	/**
+		Switches an object made before a reload to its class's newest code.
+
+		It follows the links from the object's old prototype (`__hot_link__`, set by each swap)
+		to the newest one. It applies what each reload in between moved, in order, for each
+		class from the object's own up: a renamed field's value moves to the new name, and a
+		field still at an edited literal initializer takes the new value. Then the fields the
+		new code added receive their initializers.
+
+		The swap always runs in the first bundle, which stays loaded, so this function (and
+		the methods `wrap` makes) keep no other bundle's code.
+
+		@return  False for anything that is not an object of an old class.
+	**/
+	public static function migrate(o:Dynamic):Bool {
+		return Syntax.code("(o => {
+			if (o == null || (typeof o != 'object' && typeof o != 'function')) return false;
+			const own = Object.prototype.hasOwnProperty;
+			let p = Object.getPrototypeOf(o);
+			if (p == null || !own.call(p, '__hot_link__')) return false;
+			const steps = [];
+			while (p != null && own.call(p, '__hot_link__')) { const link = p.__hot_link__; for (const s of link.steps) steps.push(s); p = link.next; }
+			Object.setPrototypeOf(o, p);
+			for (const step of steps)
+				for (let q = p; q != null && q !== Object.prototype; q = Object.getPrototypeOf(q)) {
+					const c = own.call(q, '__hot_class__') && own.call(step, q.__hot_class__) ? step[q.__hot_class__] : null;
+					if (c == null) continue;
+					for (const r of c.renames) if (own.call(o, r.from) && !own.call(o, r.to)) { o[r.to] = o[r.from]; delete o[r.from]; }
+					for (const r of c.retunes) if (own.call(o, r.field) && o[r.field] === r.from) o[r.field] = r.to;
+				}
+			for (let q = p; q != null && q !== Object.prototype; q = Object.getPrototypeOf(q))
+				for (const k of Object.getOwnPropertyNames(q))
+					if (k.startsWith('__hot_init_') && typeof q[k] == 'function') q[k].call(o);
+			return true;
+		})({0})", o);
+	}
+
+	/**
+		Makes an old class's method: it switches the object it is called on to the newest code
+		(migrate), and runs the newest method. A call on anything else, or with no object, runs
+		`fallback`, the method that replaced this one. After the first call, the object no longer
+		comes here.
+
+		It takes the id of the method it replaces (`replaced`), so a hot build's `$bind` of it
+		finds the bound method made before the reload. `removeEventListener(CLICK, onClick)` on
+		an object not yet switched over then removes the listener added before.
+	**/
+	static function wrap(key:String, fallback:Dynamic, replaced:Dynamic):Dynamic {
+		return Syntax.code("((migrate, key, fallback, replaced) => {
+			const w = function(...a) {
+				if (migrate(this)) { const f = this[key]; if (typeof f == 'function' && f !== w) return f.apply(this, a); }
+				return fallback.apply(this, a);
+			};
+			if (replaced != null && replaced.__id__ != null) w.__id__ = replaced.__id__;
+			return w;
+		})({0}, {1}, {2}, {3})", migrate, key, fallback, replaced);
 	}
 
 	/**
@@ -525,11 +652,9 @@ private class Walker {
 		seen.set(v, v);
 		var proto:Dynamic = Syntax.code("Object.getPrototypeOf({0})", v);
 		if (protos.has(proto)) {
-			var next:Dynamic = protos.get(proto);
-			Syntax.code("Object.setPrototypeOf({0}, {1})", v, next);
+			// The new class, what the edits move, and the new fields' initializers.
+			JsSwap.migrate(v);
 			objects++;
-			// Its new fields receive their initializers, each class's, from the top down.
-			Syntax.code("for (let p = {1}; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) if (k.startsWith('__hot_init_') && typeof p[k] == 'function') p[k].call({0})", v, next);
 		}
 		pending.push(v);
 		return v;

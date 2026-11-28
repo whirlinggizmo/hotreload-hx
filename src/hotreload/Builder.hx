@@ -527,7 +527,7 @@ class Builder {
 	static var kept:{key:String, path:String, files:Map<String, FileRecords>};
 
 	/** The version of the records' format, which a cache from another one is not read with. **/
-	static inline var RECORDS_FORMAT = 2;
+	static inline var RECORDS_FORMAT = 4;
 
 	/**
 		Reads every class of the program, after typing, for the reload's data.
@@ -771,7 +771,7 @@ class Builder {
 						if (info.length > 0)
 							statics.push('${haxe.Json.stringify(f.name)}:{${info.join(",")}}');
 					} else {
-						code.field(f.name, init, type == null ? "" : type);
+						code.field(f.name, init, type == null ? "" : type, f.type);
 						if (init != null && (read == AccNormal || read == AccNo) && !abstractImpl)
 							initNames.push(f.name);
 					}
@@ -1180,6 +1180,84 @@ private class Written {
 	public function valueHash():String
 		return haxe.crypto.Md5.encode(text());
 
+	/**
+		Returns a first value that is a literal (a number, a string or a boolean), as JSON.
+
+		A reload moves the objects still at an edited literal to the new one (`JsSwap`).
+
+		@return  The JSON, or null for any other first value.
+	**/
+	public function literal():Null<String> {
+		function number(text:String, negative:Bool):Null<String> {
+			var v = text.startsWith("0x") || text.startsWith("0X") ? Std.parseInt(text) * 1.0 : Std.parseFloat(text);
+			return Math.isNaN(v) || !Math.isFinite(v) || text.indexOf("_") >= 0 ? null : haxe.Json.stringify(negative ? -v : v);
+		}
+		return switch (expr.expr) {
+			case EConst(CInt(v, _)) | EConst(CFloat(v, _)): number(v, false);
+			case EUnop(OpNeg, false, {expr: EConst(CInt(v, _) | CFloat(v, _))}): number(v, true);
+			// (A single-quoted string with a `$` is interpolated, not a literal.)
+			case EConst(CString(v, kind)) if (kind != SingleQuotes || v.indexOf("$") < 0): haxe.Json.stringify(v);
+			case EConst(CIdent("true")): "true";
+			case EConst(CIdent("false")): "false";
+			default: null;
+		}
+	}
+
+	/**
+		Returns a first value that names an enum's constructor with no arguments (`Happy`,
+		`Mood.Happy`), or an enum abstract's value (`Keep`), for a field of that type.
+
+		A reload moves the objects still at an edited one to the new one (`JsSwap`). A plain
+		enum's constructor is recorded by name, since each such constant stays the same object
+		across reloads. An enum abstract's is recorded by its value, which is what the field
+		holds at run time.
+
+		@param type  The field's type.
+		@return  The enum's name and the constructor's (a plain enum), or the value as JSON (an
+			enum abstract), each with the name as written. Null for any other first value.
+	**/
+	public function enumLiteral(type:Type):Null<{?enumName:String, ?ctor:String, ?json:String, text:String}> {
+		var name = switch (expr.expr) {
+			case EConst(CIdent(n)): n;
+			case EField(_, n): n;
+			default: return null;
+		}
+		// (Null<Mood> is a Mood that may be null.)
+		var t = type.follow();
+		switch (t) {
+			case TAbstract(_.get() => {pack: [], name: "Null"}, [inner]): t = inner.follow();
+			default:
+		}
+		switch (t) {
+			case TEnum(_.get() => e, _):
+				var c = e.constructs.get(name);
+				if (c == null)
+					return null;
+				return switch (c.type.follow()) {
+					case TFun(_, _): null; // A constructor with arguments: a new object each time.
+					default: {enumName: (e.pack.length > 0 ? e.pack.join(".") + "." : "") + e.name, ctor: name, text: name};
+				}
+			case TAbstract(_.get() => a, _) if (a.meta.has(":enum") && a.impl != null):
+				var f = a.impl.get().statics.get().find(s -> s.name == name);
+				var value = f == null ? null : f.expr();
+				while (value != null)
+					switch (value.expr) {
+						case TCast(e, null) | TParenthesis(e) | TMeta(_, e): value = e;
+						default: break;
+					}
+				var json = value == null ? null : switch (value.expr) {
+					case TConst(TInt(i)): Std.string(i);
+					case TConst(TFloat(v)): Math.isNaN(Std.parseFloat(v)) ? null : haxe.Json.stringify(Std.parseFloat(v));
+					case TConst(TString(v)): haxe.Json.stringify(v);
+					case TConst(TBool(b)): b ? "true" : "false";
+					default: null;
+				}
+				return json == null ? null : {json: json, text: name};
+			default:
+				return null;
+		}
+	}
+
 	/** Returns a first value, shortened for a message (`3.0`, `"seven"`, `new Map()`). **/
 	public function shortText():String {
 		var t = ~/\s+/g.replace(text(), " ");
@@ -1237,7 +1315,8 @@ private class Written {
 	Represents a class's code as written, for a reload to compare (`JsSwap.compareCode`).
 
 	Holds hashes of the main function, the constructor, each instance field's initializer and
-	each method's closures, and each instance field's type. The hash of a closure, a main or a
+	each method's closures, each instance field's type, and an initializer's value when it is
+	a literal or an enum's constant. The hash of a closure, a main or a
 	constructor leaves out the closures inside it. An edit is therefore reported once, at the
 	closure where it was made.
 **/
@@ -1272,10 +1351,21 @@ private class CodeInfo {
 
 		@param name  The field's name.
 		@param init  Its initializer as written, or null when it has none.
-		@param type  Its type.
+		@param type  Its type as written, or "" when none is.
+		@param typed  Its type as Haxe has it, written or inferred.
 	**/
-	public function field(name:String, init:Null<Written>, type:String) {
-		fields.push('${haxe.Json.stringify(name)}:{"init":${haxe.Json.stringify(init == null ? "" : init.codeHash())},"type":${haxe.Json.stringify(type)}}');
+	public function field(name:String, init:Null<Written>, type:String, typed:Type) {
+		var info = ['"init":${haxe.Json.stringify(init == null ? "" : init.codeHash())}', '"type":${haxe.Json.stringify(type)}',
+			'"typed":${haxe.Json.stringify(haxe.macro.TypeTools.toString(typed))}'];
+		var literal = init == null ? null : init.literal();
+		var named = init == null || literal != null ? null : init.enumLiteral(typed);
+		if (literal != null)
+			info.push('"value":$literal');
+		else if (named != null && named.ctor != null)
+			info = info.concat(['"enumName":${haxe.Json.stringify(named.enumName)}', '"ctor":${haxe.Json.stringify(named.ctor)}', '"text":${haxe.Json.stringify(named.text)}']);
+		else if (named != null)
+			info = info.concat(['"value":${named.json}', '"text":${haxe.Json.stringify(named.text)}']);
+		fields.push('${haxe.Json.stringify(name)}:{${info.join(",")}}');
 	}
 
 	/**

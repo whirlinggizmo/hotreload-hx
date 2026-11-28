@@ -548,7 +548,9 @@ def dev_code():
         text = open(main).read()
         for old, new in [("\t\tenemy = new Enemy();\n", "\t\tenemy = new Enemy();\n\t\tsay(\"main v2\");\n"),
                          ('"tick v1"', '"tick v2"'), ("hp = 3;", "hp = 4;"), ("var hp:Int;", "var hp:Float;"), ("shield = 10;", "shield = 20;"),
-                         ("var mana = 5;", "var energy = 5;")]:
+                         ("var mana = 5;", "var energy = 5;"), ("var mood = Calm;", "var mood = Angry;"),
+                         ("var stance:Stance = Guard;", "var stance:Stance = Charge;"), ("enum Mood {\n\tCalm;", "enum Mood {\n\tBored;\n\tCalm;"), ('return "version v1";', 'return "version v2";'),
+                         ('static function extra()\n\t\treturn "";', "static function extra()\n\t\treturn ' unlisten=${unlisten()} detached=${detached()}';")]:
             assert old in text, old
             text = text.replace(old, new)
         save(main, text)
@@ -717,13 +719,19 @@ DEV_ENUMS = ["enums held=sad captured=sad angry3 true edited=happy false",
 
 # the code-change test's lines: the reload's messages, sorted, then the program's, before and
 # after. The program's are the same: none of the edits reaches what was already made
-DEV_CODE = ["hotreload: closure: src/Main.hx:15 changed (in Main.main, ones made before the reload run the old body)",
+DEV_CODE = ["hotreload: closure: src/Main.hx:31 changed (in Main.main, ones made before the reload run the old body)",
             "hotreload: constructor: Enemy changed (existing objects not constructed again)",
             "hotreload: field: Enemy.hp type changed (Int to Float, existing objects keep their values)",
-            "hotreload: field: Enemy.mana removed, Enemy.energy added (values not moved)",
-            "hotreload: field: Enemy.shield initializer changed (existing objects keep their values)",
+            "hotreload: field: Enemy.mana renamed to Enemy.energy (values moved)",
+            "hotreload: field: Enemy.mood initializer changed (Calm to Angry, existing objects at Calm take Angry)",
+            "hotreload: field: Enemy.shield initializer changed (10 to 20, existing objects at 10 take 20)",
+            "hotreload: field: Enemy.stance initializer changed (Guard to Charge, existing objects at Guard take Charge)",
             "hotreload: main: Main.main changed (not run again); use an @:afterHotReload hook",
-            "code tick v1 hp=3 shield=10", "code tick v1 hp=3 shield=10"]
+            # the one at its first values takes the new ones, the tuned one keeps its own; the
+            # one only a closure holds switches over at its first method call
+            "code tick v1 enemy=[hp=3 shield=10 mana=5 energy=null mood=Calm stance=1] tuned=[hp=3 shield=15 mana=5 energy=null mood=Sleepy stance=3] hidden=[hp=3 shield=10 mana=5 energy=null mood=Calm stance=1]",
+            # the listener added before is removed, and an old method called with no object runs the new code
+            "code unlisten=0 detached=version v2 tick v1 enemy=[hp=3 shield=20 mana=null energy=5 mood=Angry stance=2] tuned=[hp=3 shield=15 mana=null energy=5 mood=Sleepy stance=3] hidden=[hp=3 shield=20 mana=null energy=5 mood=Angry stance=2]"]
 
 # the recovery test's lines: no "recovery wrong" among them (the running code's enum
 # constants keep their indices after a failed load)

@@ -148,15 +148,35 @@ A static you add starts from its initial value.
 
 Everything reachable from your statics gets the new classes in place. This includes arrays,
 maps (keys and values), sets, anonymous structures, class instances and enum values. Existing
-references to those objects stay valid, shared objects stay shared, and cycles are fine.
+references to those objects stay valid, shared objects stay shared, and cycles are fine. An
+object that no static leads to, such as one only a lambda holds, switches to the new class the
+first time one of its methods is called.
 
-A field you add to a class starts at its initializer on objects that already exist:
+Fields keep their values, with three exceptions that follow what you most likely meant:
 
 ```haxe
 class Enemy {
 	public var hp:Int;       // kept
 	public var shield = 10;  // added during a reload: existing enemies get 10
+	public var speed = 3.0;  // edited from 2.0: enemies still at 2.0 get 3.0, the rest keep theirs
+	public var health = 5;   // renamed from mana: each enemy's mana moves to health
 }
+```
+
+- **A field you add** starts at its initializer on existing objects.
+- **An initializer you edit**, when it's a number, a string, a boolean or an enum's constant
+  (`Happy`, or an enum abstract's `Keep`), moves the objects still at the old value to the new
+  one. This is how you tune a value or flip a toggle such as `showHitbox` while the program
+  runs, as with a static. An object the program changed keeps its own value.
+- **A field you rename** keeps its value under the new name. A reload takes it for a rename
+  when, in the same save, one field is removed and one is added with the same type and the
+  same initializer (or neither has one). Your editor's rename does exactly that.
+
+Each of these prints a line in the console:
+
+```
+hotreload: field: game.Enemy.speed initializer changed (2 to 3, existing objects at 2 take 3)
+hotreload: field: game.Enemy.mana renamed to game.Enemy.health (values moved)
 ```
 
 Enum values are rebuilt by constructor name, so adding or reordering constructors does not
@@ -221,9 +241,9 @@ console, instead of leaving you to wonder why the change did nothing:
 ```
 hotreload: main: Main.main changed (not run again); use an @:afterHotReload hook
 hotreload: constructor: game.Enemy changed (existing objects not constructed again)
-hotreload: field: game.Enemy.shield initializer changed (existing objects keep their values)
+hotreload: field: game.Enemy.target initializer changed (existing objects keep their values)
 hotreload: field: game.Enemy.hp type changed (Int to Float, existing objects keep their values)
-hotreload: field: game.Enemy.hp removed, game.Enemy.health added (values not moved)
+hotreload: field: game.Enemy.hp, game.Enemy.mp removed, game.Enemy.health added (values not moved)
 hotreload: closure: src/Game.hx:30 changed (in Game.makeCallback, ones made before the reload run the old body)
 hotreload: enum: game.Mood.Angry moved (index 2 to 3, unreached values match another case)
 ```
@@ -311,30 +331,39 @@ callback needs local variables, since it can pass them along (`file -> loaded(fi
 
 ### Existing objects keep their field values
 
-A reload gives existing objects the new methods, but their fields keep the values they have:
+A reload gives existing objects the new methods. Beyond the cases in
+[Objects get the new code](#objects-get-the-new-code), their fields keep the values they have:
 
-- **A field you add** starts at its initializer on existing objects. Without an initializer, it
-  is `undefined` on them.
-- **An edited initializer** only applies to new objects.
+- **A field you add without an initializer** is `undefined` on existing objects.
+- **An edited initializer that isn't a literal or an enum's constant**, such as `new Map()`,
+  `width / 2` or `Moving(3)`, only applies to new objects.
 - **A field whose type changed** keeps its value on existing objects.
-- **A renamed or removed field** isn't moved. The new name is `undefined` on existing objects.
+- **Fields removed and added in a way that isn't one rename**, such as two removed and one
+  added, or two with different types or initializers, aren't moved. The new names are
+  `undefined` on existing objects, or their initializer when they have one.
 
 To give existing objects a new value, set it from an `@:afterHotReload` function. It runs on
 every reload, so take it out once the objects have the value:
 
 ```haxe
-@:afterHotReload static function retune() {
+@:afterHotReload static function retarget() {
 	for (enemy in enemies)
-		enemy.shield = 20;
+		enemy.target = new Point(0, 0);
 }
 ```
 
 ### Only reachable objects are updated
 
-An object that no static leads to keeps its old class, although its methods still forward to
-the new code. The same applies to an enum value with arguments. If you insert constructors
-before it, it can match the wrong `case`, and that is reported. Keep the objects you care about
-in a static, or in something a static leads to:
+An object that no static leads to switches to the new class the first time one of its
+methods is called. Until then it keeps the old class: `Std.isOfType` against the new class is
+false for it, and its fields are as they were. An object whose methods are never called, such
+as a plain data class, may never switch.
+
+An enum value with arguments that no static leads to isn't made again. If you insert
+constructors before its own, it can match the wrong `case`, and that is reported.
+
+Keep the objects you care about in a static, or in something a static leads to, so that every
+reload updates them right away:
 
 ```haxe
 static var enemies:Array<Enemy> = [];
@@ -528,10 +557,14 @@ between two frames:
 
 1. The new classes replace the old ones, including the main class.
 2. Statics are carried over, following the rules above.
-3. Objects reachable from the statics are switched to the new classes in place. New fields get
-   their initializers, and enum values are rebuilt.
-4. The old classes forward to the new ones. Any old code still in use, such as an old callback
-   or an object nothing led to, ends up running the new code on the same data.
+3. Objects reachable from the statics are switched to the new classes in place. Renamed
+   fields move, fields still at an edited initializer take the new one, new fields get their
+   initializers, and enum values are rebuilt.
+4. The old classes forward to the new ones. Any old code still in use, such as an old callback,
+   ends up running the new code on the same data. An old object that nothing led to switches
+   over in the same way as step 3 when one of its methods is first called. Each old class
+   keeps a link to its new one, with what each reload changed, so an object left for several
+   reloads still gets every change in order.
 
 The program keeps a request to the dev server open (a long poll), and the dev server answers it
 when a new build is ready. A reload starts as soon as the build is done.
