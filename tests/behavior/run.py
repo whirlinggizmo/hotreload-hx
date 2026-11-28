@@ -371,9 +371,20 @@ def dev_tls():
         if plain[0] != 200 or secure != plain:
             print(f"    !! main.js over HTTPS: {secure[0]}, {len(secure[1])} bytes; over HTTP: {plain[0]}, {len(plain[1])} bytes")
             return False
-        status = get(f"https://127.0.0.1:{tls_port}/__hotreload_stop", unverified)[0]
+        # (%5F is "_": the dev server decodes a path, so the proxy must too)
+        for path in ["/__hotreload_stop", "/%5F_hotreload_stop", "/__hotreload_project?x=1"]:
+            status = get(f"https://127.0.0.1:{tls_port}{path}", unverified)[0]
+            if status != 403:
+                print(f"    !! {path} through the proxy: {status}, expected 403")
+                return False
+        # The dev server refuses one a proxy passed on, whichever proxy it is.
+        marked = urllib.request.Request(f"http://127.0.0.1:{port}/__hotreload_stop", headers={"X-Forwarded-For": "192.168.1.50"})
+        status = get(marked)[0]
         if status != 403:
-            print(f"    !! /__hotreload_stop through the proxy: {status}, expected 403")
+            print(f"    !! /__hotreload_stop with X-Forwarded-For, to the dev server: {status}, expected 403")
+            return False
+        if get(f"http://127.0.0.1:{port}/__hotreload_project")[0] != 200:
+            print("    !! /__hotreload_project from this machine is refused")
             return False
     finally:
         server.stop()

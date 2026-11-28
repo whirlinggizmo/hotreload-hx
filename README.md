@@ -455,8 +455,7 @@ sidecar. You need a certificate the other device trusts, such as one made with
 (An hxml takes each argument on one line, so the macro can't be split.)
 
 Open `https://<your machine>:8443/` on the other device. The certificate and key can also come
-from the `TLS_CERT` and `TLS_KEY` environment variables. The proxy refuses the dev server's
-`/__hotreload_stop` and `/__hotreload_project`, which only this machine may use.
+from the `TLS_CERT` and `TLS_KEY` environment variables.
 
 **[Caddy](https://caddyserver.com/)** works too, with a `Caddyfile` like this one:
 
@@ -470,10 +469,16 @@ from the `TLS_CERT` and `TLS_KEY` environment variables. The proxy refuses the d
 Run it as the sidecar `["caddy", "run", "--config", "Caddyfile"]`. Caddy doesn't stop when its
 input closes, so the server kills it after 3 seconds.
 
-**nginx in Docker** also works. Killing `docker` doesn't stop the container, so the
+**nginx in Docker** also works. Add `proxy_set_header X-Forwarded-For $remote_addr;` to its
+`location` (see the note below). Killing `docker` doesn't stop the container, so the
 container's command has to exit when its input closes. In Compose, set `stdin_open: true` and
 use `command: ["sh", "-c", "nginx -g 'daemon off;' & cat > /dev/null; nginx -s stop"]`. Then
 run the sidecar as `["docker", "compose", "run", "--rm", "tls"]`.
+
+The dev server only lets this machine stop it (`DevServer.stop`). Through a proxy, every
+request seems to come from this machine, so the dev server refuses to stop for a request that
+carries `X-Forwarded-For`. The proxy above and Caddy add that header by themselves. nginx adds
+it with the line given.
 
 ## Node and web workers
 

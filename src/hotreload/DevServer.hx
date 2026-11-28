@@ -957,12 +957,19 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 		}
 		if (path == "/__hotreload_stop" || path == "/__hotreload_project") {
 			// These are accepted from this machine only. A page elsewhere must not stop the server,
-			// or learn where it runs.
+			// or learn where it runs. A request a proxy on this machine passed on (an HTTPS
+			// sidecar) comes from 127.0.0.1 too, whoever made it, so one a proxy marked is refused.
 			var peer = switch (client.getPeerName()) {
 				case Ok(addr): addr.toString();
 				case Error(_): "";
 			}
-			if (peer != "127.0.0.1") {
+			var forwarded = false;
+			for (header in lines.slice(1)) {
+				var name = header.split(":")[0].trim().toLowerCase();
+				if (name == "x-forwarded-for" || name == "forwarded" || name == "x-real-ip")
+					forwarded = true;
+			}
+			if (peer != "127.0.0.1" || forwarded) {
 				send(client, 403, "text/plain", haxe.io.Bytes.ofString("from 127.0.0.1 only"));
 				return;
 			}
