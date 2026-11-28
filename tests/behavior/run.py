@@ -38,6 +38,9 @@ it runs, and its builds. It checks the rules for statics:
   a native Map's keys and a native Set's items are walked;
 - a web worker started from the hot bundle takes on the new code with the page (in
   headless Chromium, when there is one);
+- tools/tls-proxy.js, a sidecar found through {hotreload} and pointed at {port}, serves the
+  build over HTTPS, refuses the server's local-only endpoints, and stops with the server
+  (when openssl is there to make its certificate);
 - an edit a reload cannot bring in is said: main, a closure, a constructor, a field
   initializer and a renamed field;
 - classes that import each other's statics (`import B.*` in A and `import A.*` in B) build
@@ -318,6 +321,71 @@ def dev_bind():
         if p:
             p.stop()
         server.stop()
+
+
+def dev_tls():
+    """relist/ served with tools/tls-proxy.js as a sidecar, with a certificate made for the
+    test: whether the bundle comes the same over HTTPS as over HTTP, the server's
+    local-only endpoints are refused through the proxy, and the proxy stops with the server.
+    True, False, or "skipped" when there is no openssl to make the certificate"""
+    print("\n== the TLS proxy tool, as a sidecar")
+    import ssl, urllib.error, urllib.request
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        print("    skipped: no openssl to make a certificate")
+        return "skipped"
+    work = os.path.join(HERE, "out", "tls")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "relist"), work)
+    cert, key = os.path.join(work, "cert.pem"), os.path.join(work, "key.pem")
+    made = subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                           "-keyout", key, "-out", cert], capture_output=True, text=True)
+    if made.returncode != 0:
+        print("    !! openssl: " + made.stderr.strip())
+        return False
+    ports = []
+    for _ in range(2):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+    port, tls_port = ports
+    sidecar = json.dumps(["node", "{hotreload}/tools/tls-proxy.js", "--port", str(tls_port), "--to", "{port}", "--cert", cert, "--key", key])
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "--sidecar", sidecar,
+                            "build.hxml"], os.path.join(LOGS, "dev-tls.log"))
+    unverified = ssl.create_default_context()
+    unverified.check_hostname = False
+    unverified.verify_mode = ssl.CERT_NONE
+
+    def get(url, context=None):
+        try:
+            with urllib.request.urlopen(url, context=context, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    try:
+        if not server.wait(r"hotreload: tls: https://", timeout=120):
+            return False
+        plain = get(f"http://127.0.0.1:{port}/main.js")
+        secure = get(f"https://127.0.0.1:{tls_port}/main.js", unverified)
+        if plain[0] != 200 or secure != plain:
+            print(f"    !! main.js over HTTPS: {secure[0]}, {len(secure[1])} bytes; over HTTP: {plain[0]}, {len(plain[1])} bytes")
+            return False
+        status = get(f"https://127.0.0.1:{tls_port}/__hotreload_stop", unverified)[0]
+        if status != 403:
+            print(f"    !! /__hotreload_stop through the proxy: {status}, expected 403")
+            return False
+    finally:
+        server.stop()
+    # The proxy's input closed with the server: it stops, and its port is free again.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", tls_port)) != 0:
+                return True
+        time.sleep(0.2)
+    print("    !! the proxy still serves after the server stopped")
+    return False
 
 
 def served_edit(name, edit_to, wait_first, prefixes):
@@ -717,6 +785,9 @@ def check(name, result):
     if result.get("dev_watch") is False:
         print(f"  FAILED {name}: the DevServer didn't watch and build a directory it was told to watch")
         failures += 1
+    if result.get("dev_tls") is False:
+        print(f"  FAILED {name}: the TLS proxy tool didn't serve the build, refuse the local-only endpoints, or stop with the server")
+        failures += 1
     if result.get("dev_output") is False:
         print(f"  FAILED {name}: the DevServer's build warnings didn't come before it served")
         failures += 1
@@ -743,6 +814,7 @@ if __name__ == "__main__":
     result["dev_collections"] = dev_collections()
     result["dev_code"] = dev_code()
     result["dev_worker"] = dev_worker()
+    result["dev_tls"] = dev_tls()
     result["dev_imports"] = dev_imports()
     result["dev_recovery"] = dev_recovery()
     result["server"] = server()

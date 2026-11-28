@@ -49,7 +49,8 @@ using StringTools;
 	  array of its arguments (`["docker", "compose", "run", "--rm", "tls"]`), or one string split
 	  at spaces. Its standard input is a pipe from the server, closed when the server stops,
 	  however it stops. A command that stops when its input closes stops with the server. One
-	  that does not is killed after 3 s.
+	  that does not is killed after 3 s. In its arguments, `{port}` is the server's port and
+	  `{hotreload}` this library's directory, for the tools it ships (`tools/tls-proxy.js`).
 	- `--help`: Prints these options.
 
 	A macro can also start it, from an hxml of its own beside others (for example, a watcher's):
@@ -94,7 +95,9 @@ a source file is saved. The running page or node program then switches to the ne
   --no-compilation-server     Runs a separate haxe for each rebuild instead of a compilation server.
   --sidecar <command>         Runs a command alongside the server, such as an HTTPS proxy. It starts
                               once the server is up and stops with it. Give it as a JSON array of
-                              arguments, or as one string split at spaces.
+                              arguments, or as one string split at spaces. In it, {port} is the
+                              server's port, and {hotreload} this library's directory, as in
+                              node {hotreload}/tools/tls-proxy.js --to {port} --cert C --key K.
   --log <file>                Writes the server's output, and the builds', to a file.
   --stop-with-stdin           Stops the server when its standard input closes.
   --help                      Shows this help.
@@ -854,7 +857,10 @@ restart. To stop a server: --macro hotreload.DevServer.stop(8064)";
 
 	/** Starts each sidecar, with its output to the terminal or the log. A failure is reported. **/
 	static function startSidecars(loop:Loop) {
-		for (command in sidecars) {
+		// (`{hotreload}` is this library's directory, for its own tools, and `{port}` the server's.)
+		var library = Path.directory(Path.directory(Path.directory(Path.normalize(FileSystem.absolutePath(Sys.programPath())))));
+		for (written in sidecars) {
+			var command = [for (a in written) a.replace("{hotreload}", library).replace("{port}", Std.string(port))];
 			var name = command.join(" ");
 			var input = eval.luv.Pipe.init(loop).resolve();
 			var redirect = [eval.luv.Process.toParentPipe(eval.luv.Process.stdin, input, true, false, false)];

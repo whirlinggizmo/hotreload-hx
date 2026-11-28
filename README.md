@@ -424,18 +424,56 @@ Both `serve` and `stop` use `-D hotreload-port=<n>` when no port is given:
 
 ### Sidecars
 
-A sidecar is a command that starts once the server is up and stops when it stops. A typical
-use is an HTTPS proxy, so you can test on a phone:
+A sidecar is a command that starts once the server is up and stops when it stops:
 
 ```hxml
---macro hotreload.DevServer.serve("build.hxml", {sidecars: [["docker", "compose", "run", "--rm", "tls"]]})
+--macro hotreload.DevServer.serve("build.hxml", {sidecars: [["some-command", "arg"]]})
 ```
 
+On the command line, it's `--sidecar '["some-command", "arg"]'`. In a sidecar's arguments,
+`{port}` is the server's port and `{hotreload}` is this library's directory.
+
 The sidecar's standard input is a pipe from the server, and the server closes it on shutdown.
-A sidecar that hasn't exited 3 seconds after that is killed. Killing `docker` doesn't stop the
-container, so the container's command should exit when its input closes. In Compose, set
-`stdin_open: true`. For nginx, use
-`command: ["sh", "-c", "nginx -g 'daemon off;' & cat > /dev/null; nginx -s stop"]`.
+A sidecar that hasn't exited 3 seconds after that is killed.
+
+### HTTPS
+
+On the machine you develop on, you don't need HTTPS. Browsers treat `http://localhost` as
+secure, so WebGPU, service workers, the camera and the clipboard all work there. You need
+HTTPS when you open the page from another device, such as a phone or a headset, because
+`http://192.168.1.20:8080` isn't secure. The dev server can't serve HTTPS itself, since Haxe's
+eval can't act as a TLS server, so a proxy in front of it does. Each of these runs as a
+sidecar. You need a certificate the other device trusts, such as one made with
+[mkcert](https://github.com/FiloSottile/mkcert).
+
+**The proxy that comes with hotreload-hx** needs only Node:
+
+```hxml
+--macro hotreload.DevServer.serve("build.hxml", {sidecars: [["node", "{hotreload}/tools/tls-proxy.js", "--port", "8443", "--to", "{port}", "--cert", "cert.pem", "--key", "key.pem"]]})
+```
+
+(An hxml takes each argument on one line, so the macro can't be split.)
+
+Open `https://<your machine>:8443/` on the other device. The certificate and key can also come
+from the `TLS_CERT` and `TLS_KEY` environment variables. The proxy refuses the dev server's
+`/__hotreload_stop` and `/__hotreload_project`, which only this machine may use.
+
+**[Caddy](https://caddyserver.com/)** works too, with a `Caddyfile` like this one:
+
+```
+:8443 {
+	tls cert.pem key.pem
+	reverse_proxy localhost:8080
+}
+```
+
+Run it as the sidecar `["caddy", "run", "--config", "Caddyfile"]`. Caddy doesn't stop when its
+input closes, so the server kills it after 3 seconds.
+
+**nginx in Docker** also works. Killing `docker` doesn't stop the container, so the
+container's command has to exit when its input closes. In Compose, set `stdin_open: true` and
+use `command: ["sh", "-c", "nginx -g 'daemon off;' & cat > /dev/null; nginx -s stop"]`. Then
+run the sidecar as `["docker", "compose", "run", "--rm", "tls"]`.
 
 ## Node and web workers
 
@@ -539,6 +577,7 @@ src/hotreload/
   Hooks.hx        the reload hooks
   DevServer.hx    builds, serves and rebuilds
   FileWatch.hx    file watching for the dev server
+tools/            tls-proxy.js, an HTTPS proxy to run as a sidecar
 tests/behavior/   edits a running program and checks the results
 tests/matrix/     one program put through many kinds of edits, for reading by hand
 tests/scale/      reload time by program size
