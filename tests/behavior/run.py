@@ -52,7 +52,9 @@ it runs, and its builds. It checks the rules for statics:
   starts from it on an object a reload carries over, also when the reload that added the
   field failed to load and its class's module is the compilation server's from then;
 - built through a compilation server, from its cache, into an output directory that isn't
-  there yet, the program builds without false warnings.
+  there yet, the program builds without false warnings;
+- a hot build's macros load none of eval's threads or libuv (haxe.Timer brings them in), which
+  a compiler without libuv, one running in a page, may not have.
 
     python3 tests/behavior/run.py
 
@@ -171,6 +173,28 @@ def own():
         lines = [l.strip() for l in r.stderr.splitlines() if "Warning" not in l]
     else:
         lines = [l.strip() for l in r.stderr.splitlines() if "hotreload:" in l and "src/hotreload/" in l]
+    for l in lines:
+        print("    | " + l)
+    return lines
+
+
+def macro_loads():
+    """the order/ program's hot build, verbose: the files of eval's threads and libuv that the
+    compiler read, or the errors it failed with. They are eval's alone, so only macro code
+    brings them in. haxe.Timer does, even for stamp(), and eval's Thread makes an event loop
+    with libuv as it loads"""
+    print("\n== what the macros load")
+    output = ["--js", "out/order/main.js"]
+    r = subprocess.run(["haxe", "-v", "-cp", "order", "-lib", "hotreload-hx", "--main", "Main", "-D", "hotreload", "-D", "hotreload_times",
+                        "--no-output"] + output, cwd=HERE, capture_output=True, text=True)
+    if r.returncode != 0:
+        lines = [l.strip() for l in r.stderr.splitlines() if "Warning" not in l]
+    else:
+        parsed = [l.strip().replace("\\", "/") for l in (r.stdout + r.stderr).splitlines() if l.startswith("Parsed ")]
+        if not parsed:
+            lines = ["the verbose build named no file it parsed"]
+        else:
+            lines = sorted(set(l[l.index("/std/") + 5:] for l in parsed if "/eval/_std/sys/thread/" in l or "/eval/luv/" in l))
     for l in lines:
         print("    | " + l)
     return lines
@@ -866,6 +890,9 @@ def check(name, result):
     if result["own"]:
         print(f"  FAILED {name}, hotreload-hx's src/ as a project class path: {result['own']!r}")
         failures += 1
+    if result["macro_loads"]:
+        print(f"  FAILED {name}, a hot build's macros loaded eval's threads or libuv (haxe.Timer?): {result['macro_loads']!r}")
+        failures += 1
     if result.get("local_repo"):
         print(f"  FAILED {name}, a library in the project's own repository: {result['local_repo']!r}")
         failures += 1
@@ -922,6 +949,7 @@ if __name__ == "__main__":
     result["warnings"] = warnings()
     result["order"] = order()
     result["own"] = own()
+    result["macro_loads"] = macro_loads()
     result["local_repo"] = local_repo()
     result["dev_output"] = dev_output()
     result["dev_relist"] = dev_relist()
