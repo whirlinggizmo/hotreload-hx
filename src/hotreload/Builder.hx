@@ -546,7 +546,7 @@ class Builder {
 		after a bundle that added a field failed to load.
 	**/
 	static function collect(types:Array<ModuleType>) {
-		var started = haxe.Timer.stamp();
+		var started = Sys.time();
 		attachments = [];
 		sources = [];
 		var key = recordsKey();
@@ -596,7 +596,7 @@ class Builder {
 			writeRecords(recordsCache, key, fresh);
 		kept = {key: key, path: recordsCache, files: fresh};
 		if (Context.defined("hotreload_times"))
-			Sys.println('hotreload: reload data: ${Lambda.count(fresh)} files, $read classes read, ${Std.int((haxe.Timer.stamp() - started) * 1000)} ms');
+			Sys.println('hotreload: reload data: ${Lambda.count(fresh)} files, $read classes read, ${Std.int((Sys.time() - started) * 1000)} ms');
 		sources = null;
 		if (inits.length > 0)
 			Context.defineType({
