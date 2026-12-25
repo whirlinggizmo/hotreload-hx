@@ -145,6 +145,9 @@ hotreload: static: game.State.widened kept (type changed: Int to Float)
 
 A static you add starts from its initial value.
 
+A `dynamic` static function that you replace, such as `haxe.Log.trace = myTrace`, keeps your
+function across a reload. One you leave alone takes the new code.
+
 ### Objects get the new code
 
 Everything reachable from your statics gets the new classes in place. This includes arrays,

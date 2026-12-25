@@ -96,6 +96,7 @@ class Builder {
 		configured = false;
 		staticValues = null;
 		attachments = null;
+		dynamics = null;
 		typed = false;
 		fileNames = null;
 		std = null;
@@ -520,6 +521,13 @@ class Builder {
 	/** What `attach` adds to each class in the output, by the class's JS name. **/
 	static var attachments:Map<String, Array<String>>;
 
+	/**
+		The `dynamic` static functions of each class, the standard library's too, by the class's
+		JS name (`collect`). The output keeps each one's first function (`__hot_dynamic__`), so a
+		reload tells whether the program replaced it (JsSwap).
+	**/
+	static var dynamics:Map<String, Array<String>>;
+
 	/** The file the classes' records are kept in between builds, beside the output. **/
 	static var recordsCache:String;
 
@@ -548,6 +556,7 @@ class Builder {
 	static function collect(types:Array<ModuleType>) {
 		var started = Sys.time();
 		attachments = [];
+		dynamics = [];
 		sources = [];
 		var key = recordsKey();
 		// A compilation server that keeps the macro context keeps them from the build before.
@@ -562,6 +571,9 @@ class Builder {
 		for (t in types)
 			switch (t) {
 				case TClassDecl(_.get() => c) if (!c.isInterface && !c.isExtern):
+					var replaceable = [for (f in c.statics.get()) if (f.kind.match(FMethod(MethDynamic))) f.name];
+					if (replaceable.length > 0)
+						dynamics.set(jsName(c), replaceable);
 					var file = fileOf(c.pos);
 					if (file == null || file.startsWith(stdDir()))
 						continue;
@@ -801,8 +813,9 @@ class Builder {
 	}
 
 	/**
-		Adds the reload data (`collect`) and the late-bound static functions (`findStaticValues`) to
-		the output, each on its class's closing line, so no line moves for the source map.
+		Adds the reload data (`collect`), the late-bound static functions (`findStaticValues`) and
+		the `dynamic` static functions' first functions (`dynamics`) to the output, each on its
+		class's closing line, so no line moves for the source map.
 
 		A class the output does not have (removed as dead code) gets nothing. A static function
 		passed as a value whose class is not found is reported.
@@ -817,6 +830,13 @@ class Builder {
 				if (!lines.exists(name))
 					lines.set(name, []);
 				lines.get(name).push(line);
+			}
+		// After the late-bound wrappers, so a wrapped one is its first function too.
+		if (dynamics != null)
+			for (name => names in dynamics) {
+				if (!lines.exists(name))
+					lines.set(name, []);
+				lines.get(name).push('$name.__hot_dynamic__ = {${[for (n in names) '${haxe.Json.stringify(n)}: $name[${haxe.Json.stringify(n)}]'].join(", ")}};');
 			}
 		if (!lines.keys().hasNext())
 			return text;

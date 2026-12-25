@@ -28,6 +28,9 @@ it runs, and its builds. It checks the rules for statics:
 - a listener added before a reload as a bound method (addEventListener(CLICK, onClick))
   or a static function, where the reload's walk doesn't reach it, runs the new code after
   it, and the new code can remove it;
+- a `dynamic` static function the program replaced, the standard library's haxe.Log.trace
+  or its own (with a static function, whose edits it then runs), keeps the program's function
+  across a reload; one it left alone is the new code's;
 - an enum constant with no arguments is the same object across a reload, its index the new
   code's: one a closure holds still matches its case and equals the new code's constant,
   with constructors put before it; a moved constructor with arguments is said;
@@ -347,6 +350,41 @@ def dev_bind():
                 return None
         # (lines can come together in one read: taken from the log)
         return [l for l in open(p.log).read().splitlines() if l.startswith(("click v", "tick v", "removed="))]
+    finally:
+        if p:
+            p.stop()
+        server.stop()
+
+
+def dev_dynamic():
+    """a copy of dynamic/ served and run in node, with haxe.Log.trace and Fmt.label replaced by
+    the main class and Fmt.tag left alone: whether after each of two reloads the replaced ones
+    are still the program's (Fmt.label's replacement the new code's) and Fmt.tag the new
+    code's. Its lines, or None"""
+    print("\n== a dynamic function the program replaced, across a reload (JS)")
+    work = os.path.join(HERE, "out", "dynamic")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "dynamic"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"],
+                     os.path.join(LOGS, "dev-dynamic-server.log"))
+    p = None
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120, show=False):
+            return None
+        env = dict(os.environ, HOTRELOAD_URL=f"http://127.0.0.1:{port}/__hotreload")
+        p = Program(work, ["node", "out/main.js"], os.path.join(LOGS, "dev-dynamic.log"), env=env)
+        if not p.wait(r"tag v1", timeout=30):
+            return None
+        fmt = os.path.join(work, "src", "Fmt.hx")
+        for was, v in [("v1", "v2"), ("v2", "v3")]:
+            save(fmt, open(fmt).read().replace(was, v))
+            if not p.wait(rf"tag {v}", timeout=60):
+                return None
+        # (lines can come together in one read: taken from the log)
+        return [l for l in open(p.log).read().splitlines() if "fancy v" in l or "plain v" in l or l.startswith("tag v")]
     finally:
         if p:
             p.stop()
@@ -821,6 +859,10 @@ WARNINGS = sorted([
 DEV_BIND = ["click v1", "tick v1", "click v2", "tick v2", "removed=true listeners=0",
             "click v3", "tick v3", "removed=true listeners=0"]
 
+# the dynamic-function test's lines: before the reloads, then after each one. The trace stays
+# the program's, Fmt.label stays fancy (the new code's fancy), and Fmt.tag is the new code's
+DEV_DYNAMIC = ["trace fancy v1 x", "tag v1", "trace fancy v2 x", "tag v2", "trace fancy v3 x", "tag v3"]
+
 # the enum test's lines: before the reload, the moved constructor with arguments, and after.
 # The captured Angry(3) matches Sad's case: a value with arguments the reload doesn't reach
 # can't be kept, only said
@@ -902,6 +944,9 @@ def check(name, result):
     if "dev_bind" in result and result["dev_bind"] != DEV_BIND:
         print(f"  FAILED {name}, a bound method across reloads: {result['dev_bind']!r}, expected {DEV_BIND!r}")
         failures += 1
+    if "dev_dynamic" in result and result["dev_dynamic"] != DEV_DYNAMIC:
+        print(f"  FAILED {name}, a replaced dynamic function across reloads: {result['dev_dynamic']!r}, expected {DEV_DYNAMIC!r}")
+        failures += 1
     if "dev_enums" in result and result["dev_enums"] != DEV_ENUMS:
         print(f"  FAILED {name}, enum values across a reload: {result['dev_enums']!r}, expected {DEV_ENUMS!r}")
         failures += 1
@@ -955,6 +1000,7 @@ if __name__ == "__main__":
     result["dev_relist"] = dev_relist()
     result["dev_watch"] = dev_watch()
     result["dev_bind"] = dev_bind()
+    result["dev_dynamic"] = dev_dynamic()
     result["dev_enums"] = dev_enums()
     result["dev_collections"] = dev_collections()
     result["dev_code"] = dev_code()

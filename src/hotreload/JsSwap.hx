@@ -19,7 +19,10 @@ import js.Syntax;
 	   keeps its first value. A static the new code does not have is carried anyway, unused.
 	   Haxe does not emit a static with no first value, so a class's JS cannot tell a removed
 	   static from one never set. A function that is a method of the old code
-	   (`onFrame = Guest.frame`) becomes the new code's.
+	   (`onFrame = Guest.frame`) becomes the new code's. A `dynamic` static function that the
+	   program replaced (`haxe.Log.trace = myTrace`) keeps the program's function, since the
+	   build records each one's first function (`__hot_dynamic__`). One it left alone is the
+	   new code's.
 	3. The objects the statics hold are carried over. The walk covers arrays, maps and plain
 	   objects. An object of an old class receives the new class's prototype, in place. It
 	   stays the same object, so every reference to it stays valid. A renamed field's value
@@ -279,8 +282,18 @@ class JsSwap {
 				classes.set(o, n);
 				if (o.prototype != null && n.prototype != null)
 					protos.set(o.prototype, n.prototype);
+				// A `dynamic` static function the program may have replaced (Builder.dynamics) is
+				// carried as a value, below. Its first function leads to the new one's.
+				var firstO:Dynamic = Reflect.field(o, "__hot_dynamic__");
+				var firstN:Dynamic = Reflect.field(n, "__hot_dynamic__");
+				for (key in dynamics(o)) {
+					var was:Dynamic = Reflect.field(firstO, key);
+					var now:Dynamic = firstN == null ? null : Reflect.field(firstN, key);
+					if (was != null && now != null && was.__hot_impl__ == null)
+						functions.set(was, now);
+				}
 				for (key in methods(o))
-					if (Syntax.code("typeof {0}[{1}] == 'function'", n, key)) {
+					if (!isDynamic(o, key) && Syntax.code("typeof {0}[{1}] == 'function'", n, key)) {
 						var was:Dynamic = Reflect.field(o, key);
 						if (was.__hot_impl__ != null) {
 							// A static function passed as a value (Builder.attach) stays the
@@ -333,8 +346,19 @@ class JsSwap {
 				continue; // The first bundle's statics already read the old bundle's.
 			var was:Dynamic = Reflect.field(p.o, "__hot_statics__");
 			var now:Dynamic = Reflect.field(p.n, "__hot_statics__");
+			// A `dynamic` static function the program replaced keeps the program's function. One
+			// it left alone is the new code's.
+			var firstO:Dynamic = Reflect.field(p.o, "__hot_dynamic__");
+			for (key in dynamics(p.o))
+				if (isDynamic(p.n, key)) {
+					var value:Dynamic = Reflect.field(p.o, key);
+					if (Syntax.code("{0} !== {1}", value, Reflect.field(firstO, key))) {
+						Reflect.setField(p.n, key, walker.visit(value));
+						kept++;
+					}
+				}
 			for (key in statics(p.o))
-				if (!isMethod(p.n, key)) {
+				if (!isMethod(p.n, key) && !isDynamic(p.n, key)) {
 					var w:Dynamic = was == null ? null : Reflect.field(was, key);
 					var n:Dynamic = now == null ? null : Reflect.field(now, key);
 					var value:Dynamic = Reflect.field(p.o, key);
@@ -371,11 +395,17 @@ class JsSwap {
 		for (p in pairs) {
 			var n = p.n;
 			for (key in statics(p.o))
-				if (!isMethod(n, key))
+				if (!isMethod(n, key) && !isDynamic(n, key))
 					Syntax.code("Object.defineProperty({0}, {1}, {get: () => {2}[{1}], set: (v) => { {2}[{1}] = v; }, configurable: true, enumerable: true})",
 						p.o, key, n);
+			// A `dynamic` static function reads and writes the new class's, as a static does. It
+			// stays not enumerable, as the method it was.
+			for (key in dynamics(p.o))
+				if (isDynamic(n, key))
+					Syntax.code("Object.defineProperty({0}, {1}, {get: () => {2}[{1}], set: (v) => { {2}[{1}] = v; }, configurable: true, enumerable: false})",
+						p.o, key, n);
 			for (key in methods(p.o))
-				if (Syntax.code("typeof {0}[{1}] == 'function'", n, key))
+				if (!isDynamic(p.o, key) && Syntax.code("typeof {0}[{1}] == 'function'", n, key))
 					Syntax.code("Object.defineProperty({0}, {1}, {value: {2}[{1}], writable: true, configurable: true})", p.o, key, n);
 			// An old object's method switches it to the new class first (wrap).
 			if (p.o.prototype != null && n.prototype != null)
@@ -607,6 +637,14 @@ class JsSwap {
 	/** Returns a class's statics, its own enumerable properties, excluding Haxe's own (`__name__`). **/
 	static function statics(o:Dynamic):Array<String>
 		return Syntax.code("Object.keys({0}).filter(k => !k.startsWith('__'))", o);
+
+	/** Returns a class's `dynamic` static functions, which the program can replace (Builder.dynamics). **/
+	static function dynamics(o:Dynamic):Array<String>
+		return Syntax.code("(() => { const d = Object.prototype.hasOwnProperty.call({0}, '__hot_dynamic__') ? {0}.__hot_dynamic__ : null; return d ? Object.keys(d) : []; })()", o);
+
+	/** Returns whether a class has a `dynamic` static function by that name. **/
+	static function isDynamic(o:Dynamic, key:String):Bool
+		return dynamics(o).indexOf(key) >= 0;
 
 	/** Returns whether a class has a method by that name (and so no static). **/
 	static function isMethod(o:Dynamic, key:String):Bool
