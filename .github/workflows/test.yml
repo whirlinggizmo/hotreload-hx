@@ -18,9 +18,9 @@ jobs:
       # Where Playwright puts the headless Chromium, for the web worker test.
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/../ms-playwright
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: krdlab/setup-haxe@v1
+      - uses: krdlab/setup-haxe@v2
         if: runner.os != 'macOS'
         with:
           haxe-version: 4.3.7
@@ -33,11 +33,11 @@ jobs:
           haxelib setup "$HOME/haxelib"
           haxe --version
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -52,7 +52,7 @@ jobs:
 
       - name: Keep the logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-${{ matrix.os }}
           path: tests/behavior/logs/
@@ -65,10 +65,10 @@ jobs:
     env:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/../ms-playwright
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # (For neko and haxelib's setup. The nightly's own haxe and haxelib go first on the PATH below.)
-      - uses: krdlab/setup-haxe@v1
+      - uses: krdlab/setup-haxe@v2
         with:
           haxe-version: 4.3.7
 
@@ -79,11 +79,11 @@ jobs:
           echo "$RUNNER_TEMP/haxe-nightly" >> "$GITHUB_PATH"
           echo "HAXE_STD_PATH=$RUNNER_TEMP/haxe-nightly/std" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -100,7 +100,7 @@ jobs:
 
       - name: Keep the logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-haxe-nightly
           path: tests/behavior/logs/
