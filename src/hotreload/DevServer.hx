@@ -73,7 +73,8 @@ using StringTools;
 	```
 
 	The server serves the build's output directory at `/`, with Range requests (an engine may
-	stream assets). `/__hotreload` reports the latest build. With `?since=<n>`, it answers once a
+	stream assets). `/__hotreload_status` reports whether the last save is running, and the errors
+	if it isn't (Status). `/__hotreload` reports the latest build. With `?since=<n>`, it answers once a
 	build newer than n exists. `/__hotreload_assets` reports which served files changed, with
 	`?since=<n>` the same way. `/__hotreload_project` reports the directory the server was started
 	in. `/__hotreload_stop` stops the server, and is accepted only from this machine.
@@ -185,6 +186,9 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 
 	static var sidecarsRunning = new Array<{process:eval.luv.Process, input:eval.luv.Pipe}>();
 	static var sidecarsStopped = new sys.thread.Lock();
+
+	/** The pages open, and what they say of themselves (`/__hotreload_status`). Used on the serving loop alone. **/
+	static var pages = new Status();
 
 	static var assetVersion = 0;
 
@@ -562,6 +566,21 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 
 	// --- building ---
 
+	/** The checks of the sources begun and ended, so a status can wait for one that began after it was asked for. **/
+	static var checksStarted = 0;
+
+	static var checksDone = 0;
+
+	/** Whether a save was seen and isn't built yet, and whether it is being built. **/
+	static var saving = false;
+
+	static var building = false;
+
+	/** When the latest build was done, and the compiler's messages of the last one, if it failed. **/
+	static var builtAt = 0.0;
+
+	static var buildErrors = new Array<String>();
+
 	static function watch(compilationServer:String) {
 		var sourceWatch = new FileWatch(sources);
 		// This follows the sources' first stamps, so a save from here on is a change.
@@ -570,9 +589,20 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 		while (running) {
 			Sys.sleep(CHECK_INTERVAL);
 			// A build starts once the sources have stopped changing (FileWatch).
+			lock.acquire();
+			var check = ++checksStarted;
+			lock.release();
 			var paths = sourceWatch.check();
+			lock.acquire();
+			saving = sourceWatch.settling;
+			building = paths != null;
+			lock.release();
 			if (paths != null && rebuild(paths, compilationServer))
 				sourceWatch.relist();
+			lock.acquire();
+			building = false;
+			checksDone = check;
+			lock.release();
 		}
 	}
 
@@ -670,7 +700,8 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 		var args = buildArgs(compilationServer);
 		for (d in reloadDefines)
 			args = args.concat(["-D", d]);
-		var code = runHaxe(args);
+		var messages = new Array<String>();
+		var code = runHaxe(args, messages);
 		// An edited hxml may have changed the class paths. The new ones are watched from now on.
 		var relisted = false;
 		if (code == 0 && FileSystem.exists(configFile)) {
@@ -688,9 +719,12 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 			stamp(next);
 			version = next;
 			failed = false;
+			buildErrors = [];
 		} else {
 			failed = true;
+			buildErrors = [for (m in messages) if (m.trim() != "" && m.indexOf(" : Warning : ") < 0) m].slice(0, 50);
 		}
+		builtAt = haxe.Timer.stamp();
 		lock.release();
 		var ms = Math.round((haxe.Timer.stamp() - start) * 1000);
 		say(code == 0 ? 'hotreload: build: done ($ms ms)' : "hotreload: build: failed (continuing with last successful build)");
@@ -802,19 +836,20 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 	/**
 		Runs haxe with the arguments, and passes its messages to the terminal, or to the log (--log).
 
+		@param messages  Optional. Receives the messages too, a line each.
 		@return  The exit code.
 	**/
-	static function runHaxe(args:Array<String>):Int {
+	static function runHaxe(args:Array<String>, ?messages:Array<String>):Int {
 		// The output is passed on a line at a time, as it comes. Sys.command is not used, because
 		// `haxe --run` holds its child's stderr (the compiler's warnings and errors) until this ends.
 		var p = new Process("haxe", args);
 		// Both streams are read at once, because a full pipe would stall the compiler.
 		var read = new sys.thread.Lock();
 		Thread.create(() -> {
-			passOn(p.stderr, Sys.stderr());
+			passOn(p.stderr, Sys.stderr(), messages);
 			read.release();
 		});
-		passOn(p.stdout, Sys.stdout());
+		passOn(p.stdout, Sys.stdout(), messages);
 		read.wait();
 		var code = p.exitCode();
 		p.close();
@@ -822,10 +857,15 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 	}
 
 	/** Passes a build's output, line by line, to the same stream of this process (or to the log). **/
-	static function passOn(input:haxe.io.Input, output:haxe.io.Output) {
+	static function passOn(input:haxe.io.Input, output:haxe.io.Output, ?messages:Array<String>) {
 		try {
 			while (true) {
 				var line = input.readLine();
+				if (messages != null) {
+					logLock.acquire();
+					messages.push(line);
+					logLock.release();
+				}
 				if (log != null) {
 					say(line);
 				} else {
@@ -969,16 +1009,68 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 				range = header.substr(6).trim();
 		var parts = request.split(" ");
 		var path = StringTools.urlDecode(parts[1].split("?")[0]);
+		var query = [for (pair in parts[1].split("?").slice(1).join("?").split("&")) pair.split("=")[0] => StringTools.urlDecode(pair.split("=").slice(1).join("="))];
+		if (path == "/__hotreload_status") {
+			// With ?wait, the answer is held until a save made before the request is built and the page
+			// has run it, or failed to. Every save made before it is seen by the next check.
+			lock.acquire();
+			var check = checksStarted + 1;
+			lock.release();
+			hold(!query.exists("wait") ? null : () -> {
+				lock.acquire();
+				var settled = checksDone >= check && !saving && !building;
+				var failed = failed, version = version, since = builtAt;
+				lock.release();
+				settled && (failed || pages.settled(version, since));
+			}, () -> {
+				lock.acquire();
+				var body = haxe.Json.stringify(pages.status(version, saving || building, failed, buildErrors), "  ");
+				lock.release();
+				send(client, 200, "application/json", haxe.io.Bytes.ofString(body + "\n"));
+			}, 120);
+			return;
+		}
+		if (path == "/__hotreload_page") {
+			// What a page says of itself (JsSwap.report).
+			var error = try pages.heard(query.get("page"), haxe.Json.parse(query.get("data"))) catch (_) null;
+			if (error != null)
+				say("hotreload: page: error (" + error + ")");
+			send(client, 200, "text/plain", haxe.io.Bytes.ofString("ok"));
+			return;
+		}
 		if (path == "/__hotreload") {
 			// With ?since=<version>, the answer is held until a newer build exists (or a while passes). A
 			// page then hears of a build as soon as it is built, rather than at its next request.
 			var since = Std.parseInt(parts[1].indexOf("since=") >= 0 ? parts[1].split("since=")[1].split("&")[0] : "");
+			// A page's poll is open as long as the page is.
+			var page = query.get("page");
+			var closed = false;
+			if (page != null) {
+				pages.opened(page);
+				Stream.readStart(client, result -> switch (result) {
+					case Ok(_):
+					case Error(_) if (!closed):
+						closed = true;
+						pages.closed(page);
+						Handle.close(client, () -> {});
+					case Error(_):
+				});
+			}
 			hold(since == null ? null : () -> {
+				if (closed)
+					return true;
 				lock.acquire();
 				var newer = version > since;
 				lock.release();
 				newer;
 			}, () -> {
+				if (closed)
+					return;
+				if (page != null) {
+					closed = true;
+					Stream.readStop(client);
+					pages.answered(page);
+				}
 				lock.acquire();
 				var body = haxe.Json.stringify({version: version, url: bundleUrl, file: config.js, failed: failed});
 				lock.release();
@@ -1059,13 +1151,13 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 		Answers a long poll.
 
 		Without a condition, the answer is sent at once. Otherwise it is held (by the serving loop's
-		check) until the condition is met, for up to 20 s.
+		check) until the condition is met, for up to `seconds`.
 	**/
-	static function hold(ready:Null<() -> Bool>, answer:() -> Void) {
+	static function hold(ready:Null<() -> Bool>, answer:() -> Void, seconds = 20.0) {
 		if (ready == null || ready())
 			answer();
 		else
-			waiting.push({ready: ready, end: haxe.Timer.stamp() + 20, answer: answer});
+			waiting.push({ready: ready, end: haxe.Timer.stamp() + seconds, answer: answer});
 	}
 
 	/**

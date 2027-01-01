@@ -18,6 +18,7 @@ it runs, and its builds. It checks the rules for statics:
   isn't run early;
 - hotreload-hx's own classes are never the project's, even with its src/ among the
   project's class paths: not warned about;
+- the DevServer's status tells, right after a save, whether it runs, and the errors if it doesn't;
 - the first save of a session compiles what was saved, not the whole program again;
 - the DevServer shows a build's warnings as the build finishes, not when it stops;
 - a library in the project's own repository (.haxelib/, haxelib newrepo), inside its
@@ -69,6 +70,7 @@ it runs, and its builds. It checks the rules for statics:
 It exits with 1 when something differs from what's expected.
 """
 import json, os, re, shutil, socket, subprocess, sys, time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "matrix"))
@@ -754,6 +756,84 @@ def dev_frames():
         server.stop()
 
 
+# What dev_status reads after each save, with `?wait`: the state, the version that runs, and a part
+# of its first error or note.
+DEV_STATUS = [
+    ("no page", None, ""),
+    ("running", 0, ""),
+    ("stopped", 1, "Error: broken"),
+    ("failed", 1, "Main.hx:"),
+    ("running", 2, ""),
+    ("refused", 2, "no start"),
+    ("running", 4, ""),
+    ("no page", None, ""),
+]
+
+
+def dev_status():
+    """frames/, served and opened in headless Chromium: what /__hotreload_status?wait answers when
+    it is asked right after each save. Its states as in DEV_STATUS, "skipped" when there is no
+    headless Chromium, or None"""
+    print("\n== the status after a save (JS, headless Chromium)")
+    chromium = headless_chromium()
+    if chromium is None:
+        print("    skipped: no headless Chromium (set CHROMIUM, or install Playwright's)")
+        return "skipped"
+    work = os.path.join(HERE, "out", "status")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "frames"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"],
+                     os.path.join(LOGS, "dev-status-server.log"))
+    browser = None
+    seen = []
+
+    def ask(wait="?wait"):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/__hotreload_status{wait}", timeout=130) as r:
+            return json.load(r)
+
+    def note():
+        status = ask()
+        print(f"    | {status['state']}: {status['message']} {status['errors'][:1]}")
+        want = DEV_STATUS[len(seen)][2] if len(seen) < len(DEV_STATUS) else ""
+        said = "\n".join(status["errors"])
+        seen.append((status["state"], status["running"], want if want and want in said else said))
+
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120, show=False):
+            return None
+        note()
+        browser = Program(work, [chromium, "--no-sandbox", "--enable-logging=stderr", "--v=0",
+                                 "--user-data-dir=" + os.path.join(work, "profile"), f"http://127.0.0.1:{port}/index.html"],
+                          os.path.join(LOGS, "dev-status-browser.log"))
+        deadline = time.time() + 60
+        while ask("")["pages"] == 0 and time.time() < deadline:
+            time.sleep(0.1)
+        note()
+        main = os.path.join(work, "src", "Main.hx")
+        good = open(main).read()
+        for text in [good.replace("BROKEN = false", "BROKEN = true"),
+                     good + "\nclass Wrong { static var x:Int = missing; }\n",
+                     good + "\n",
+                     good.replace("class Main {", "class Main {\n\tstatic var start = begin();\n\tstatic function begin():Int throw new js.lib.Error(\"no start\");\n", 1),
+                     good + "\n\n"]:
+            save(main, text)
+            note()
+        browser.stop()
+        browser = None
+        deadline = time.time() + 20
+        while ask("")["pages"] > 0 and time.time() < deadline:
+            time.sleep(0.1)
+        note()
+        return seen
+    finally:
+        if browser:
+            browser.stop()
+        server.stop()
+
+
 def dev_first():
     """first/, served, and one file saved: whether the first save compiles that file only, and not
     the whole program again. How often the class that wasn't saved was compiled, or None"""
@@ -1131,6 +1211,9 @@ def check(name, result):
     if "dev_frames" in result and result["dev_frames"] not in ("skipped", DEV_FRAMES):
         print(f"  FAILED {name}, an error in a frame and its fix: {result['dev_frames']!r}, expected {DEV_FRAMES!r}")
         failures += 1
+    if result.get("dev_status") not in ("skipped", DEV_STATUS):
+        print(f"  FAILED {name}, the status after a save: {result.get('dev_status')!r}, expected {DEV_STATUS!r}")
+        failures += 1
     if result.get("dev_first") != 1:
         print(f"  FAILED {name}: the first save compiled a class that wasn't saved (compiled {result.get('dev_first')!r} times, expected 1)")
         failures += 1
@@ -1169,6 +1252,7 @@ if __name__ == "__main__":
     result["dev_dynamic"] = dev_dynamic()
     result["dev_enums"] = dev_enums()
     result["dev_collections"] = dev_collections()
+    result["dev_status"] = dev_status()
     result["dev_first"] = dev_first()
     result["dev_code"] = dev_code()
     result["dev_worker"] = dev_worker()

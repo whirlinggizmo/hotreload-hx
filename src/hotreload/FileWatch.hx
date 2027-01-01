@@ -25,7 +25,8 @@ class FileWatch {
 	var changed = new Array<String>();
 
 	var before:Map<String, Stamp>;
-	var settling = false;
+	/** Whether files have changed and may still be changing, so that the batch isn't returned yet. **/
+	public var settling(default, null) = false;
 
 	/** The number of checks in a row that found nothing changing, while a batch settles. **/
 	var quiet = 0;

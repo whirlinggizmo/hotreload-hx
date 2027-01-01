@@ -433,6 +433,40 @@ hotreload: reload: cannot load /main.js (Error: bad init)
 hotreload: reload: failed (TypeError: ...); save again to retry
 ```
 
+### Asking whether a save is running
+
+A script, an editor or an agent that can't see the page can ask the dev server:
+
+```sh
+curl 'localhost:8080/__hotreload_status?wait'
+```
+
+With `?wait`, the answer comes once the last save is built and the page has run it, or failed to. So
+ask right after a save. It is JSON:
+
+| Field               | What it has                                                                      |
+| ------------------- | -------------------------------------------------------------------------------- |
+| `ok`                | True when the last save is running without an error.                              |
+| `state`             | `running`, or what went wrong (below).                                           |
+| `message`           | The same as a sentence.                                                          |
+| `built`, `running`  | The number of the latest build, and of the one the page runs.                    |
+| `errors`            | The compiler's messages, or the page's errors with their stacks.                 |
+| `notes`             | What the reload reset or couldn't bring in, as the page's console says it.       |
+| `pages`             | How many pages are open.                                                         |
+
+The states besides `running` are:
+
+- `failed`: the last save doesn't compile.
+- `refused`: the page couldn't load it, and runs the build before.
+- `stopped`: an error in a frame ended the program's loop. The next reload goes on from there.
+- `errors`: it runs, and there were errors nothing caught.
+- `loaded`: it is loaded, and nothing was drawn since. The page is hidden, or doesn't draw frames.
+- `no page`: it is built, and no page is open.
+- `building` and `loading`: it isn't there yet. Without `?wait` these are common.
+
+`running` tells that the code runs, not that it does what you meant. The state kept from before the
+save may also hide a mistake, so load the page again once you are done.
+
 ## The dev server
 
 ```bash

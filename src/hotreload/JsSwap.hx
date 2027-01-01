@@ -73,6 +73,12 @@ class JsSwap {
 			adoptEnums(bundles[bundles.length - 2].enums, bundle.enums, bundle.adopted);
 			return true;
 		}
+		pageId = Syntax.code("Math.random().toString(36).slice(2)");
+		reports = Syntax.code("Promise.resolve()");
+		state.note = (message:String) -> report("note", message);
+		runs = builtVersion();
+		report("loaded");
+		watchErrors();
 		watchFrames();
 		Syntax.code("setTimeout({0}, 0)", poll);
 		Syntax.code("setTimeout({0}, 0)", pollAssets);
@@ -134,6 +140,7 @@ class JsSwap {
 					try {
 						callback.call(this, time);
 						ended = false;
+						{2}();
 					} finally {
 						inFrame = false;
 						if (ended && loop && asked == before)
@@ -146,11 +153,77 @@ class JsSwap {
 				{1}(id);
 				return cancel.call(globalThis, id);
 			};
-		})()", frameEnded, frameCancelled);
+		})()", frameEnded, frameCancelled, frameDone);
 	}
+
+	// (These have no first values here: register sets them, before the program's statics are set.)
+
+	/** Names this page to the DevServer. **/
+	static var pageId:String;
+
+	/** The build that runs: the one that loaded and was swapped in last. **/
+	static var runs:Int;
+
+	/** When it was, until frames are known to be drawn since. **/
+	static var loadedAt:Null<Float>;
+
+	/** What was said of an error since, each once. **/
+	static var errorsSaid:Array<String>;
+
+	/** The reports sent so far, one after another. **/
+	static var reports:Dynamic;
+
+	/**
+		Tells the DevServer what became of a build, for its `/__hotreload_status` (Status).
+
+		The reports go one after another, so they arrive in order. A server that doesn't take them
+		(another one that speaks this protocol), or none, is no error.
+	**/
+	static function report(kind:String, ?text:String, ?version:Int) {
+		if (kind == "loaded") {
+			loadedAt = haxe.Timer.stamp();
+			errorsSaid = [];
+		}
+		// (It goes in the address, which shouldn't be too long.)
+		var said = {kind: kind, version: version == null ? runs : version, text: text == null ? null : text.substr(0, 2000)};
+		reports = Syntax.code("{0}.then(() => fetch({1} + '_page?page=' + {2} + '&data=' + encodeURIComponent(JSON.stringify({3})), {cache: 'no-store'})).catch(() => {})",
+			reports, statusUrl(), pageId, said);
+	}
+
+	/** Reports the page's errors that nothing catches, as its console does. They are only listened to. **/
+	static function watchErrors() {
+		if (!inBrowser())
+			return;
+		Syntax.code("globalThis.addEventListener('error', e => {0}(e.error != null ? e.error : e.message))", errorSeen);
+		Syntax.code("globalThis.addEventListener('unhandledrejection', e => {0}(e.reason))", errorSeen);
+	}
+
+	static function errorSeen(e:Dynamic) {
+		var text = describe(e);
+		if (errorsSaid.length >= 20 || errorsSaid.indexOf(text) >= 0)
+			return;
+		errorsSaid.push(text);
+		report("error", text);
+	}
+
+	/** An error's message and where it was thrown, without the page's address. **/
+	static function describe(e:Dynamic):String {
+		var text:String = Syntax.code("String({0} != null && {0}.stack ? ({0}.stack.includes(String({0}.message)) ? {0}.stack : {0} + '\\n' + {0}.stack) : {0})", e);
+		if (Syntax.code("typeof location != 'undefined'"))
+			text = text.split(Syntax.code("location.origin") + "/").join("");
+		return text.split("\n").slice(0, 14).join("\n");
+	}
+
+	/** A frame ended without an error. A moment after a build loaded, one tells that the program goes on. **/
+	static function frameDone()
+		if (loadedAt != null && haxe.Timer.stamp() - loadedAt > 0.2) {
+			loadedAt = null;
+			report("frames");
+		}
 
 	static function frameEnded(callback:Dynamic, id:Int) {
 		log("frames: stopped by an error in a frame; edit it and save, and they go on");
+		report("stopped");
 		endedFrames.push({callback: callback, id: id});
 	}
 
@@ -317,7 +390,7 @@ class JsSwap {
 			if (busy)
 				return;
 			busy = true;
-			Syntax.code("fetch({0} + '?since=' + {1}, {cache: 'no-store'}).then(r => r.json())", statusUrl(), state.version).then((info:Dynamic) -> {
+			Syntax.code("fetch({0} + '?since=' + {1} + '&page=' + {2}, {cache: 'no-store'}).then(r => r.json())", statusUrl(), state.version, pageId).then((info:Dynamic) -> {
 				if (info.version <= state.version) {
 					busy = false;
 					Syntax.code("setTimeout({0}, 0)", ask);
@@ -326,13 +399,17 @@ class JsSwap {
 				state.version = info.version;
 				var bundles:Array<Dynamic> = state.bundles;
 				var before = bundles.length;
+				report("reloading");
 				load(info).then(_ -> {
 					// A swap that throws partway leaves some classes swapped. Polling goes on,
 					// so the next build swaps in from where this one stopped.
 					if (bundles.length > before)
 						try {
+							runs = info.version;
+							report("loaded");
 							swap(bundles[bundles.length - 2], bundles[bundles.length - 1]);
 						} catch (e:Dynamic) {
+							report("refused", describe(e));
 							log('reload: failed (${Std.string(e)}); save again to retry');
 						}
 					busy = false;
@@ -346,6 +423,7 @@ class JsSwap {
 							a.value._hx_index = a.index;
 					}
 					log('reload: cannot load ${info.url} ($e)');
+					report("refused", describe(e), info.version);
 					busy = false;
 					Syntax.code("setTimeout({0}, 0)", ask);
 				});
@@ -396,8 +474,11 @@ class JsSwap {
 		return Syntax.code("new Promise(resolve => { const fs = process.getBuiltinModule('fs'); (0, eval)(fs.readFileSync({0}, 'utf8') + '\\n//# sourceURL=' + {0} + '?v=' + {1}); resolve(null); })", info.file, info.version);
 	}
 
-	static function log(message:String)
+	static function log(message:String) {
 		Syntax.code("console.log({0})", "hotreload: " + message);
+		// (The first bundle reports. A newer one says some of these as it loads.)
+		Syntax.code("globalThis.__hotreload.note({0})", message);
+	}
 
 	/** Reports a reload hook, or a main class's callback, that threw. **/
 	static function hookFailed(name:String, e:Dynamic)
@@ -959,7 +1040,7 @@ private class Walker {
 		var ctor:String = constructs[v._hx_index]._hx_name;
 		var made:Dynamic = Reflect.field(newEnum, ctor);
 		if (made == null) {
-			Syntax.code("console.log({0})", 'hotreload: enum: $name.$ctor removed from the new code (old value kept)');
+			@:privateAccess JsSwap.log('enum: $name.$ctor removed from the new code (old value kept)');
 			seen.set(v, v);
 			return v;
 		}
