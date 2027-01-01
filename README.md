@@ -122,8 +122,9 @@ After a reload, `score` and `enemies` are exactly what they were. There are thre
 
 - **You edited the initial value.** If you change `static var speed = 3.0;` to `4.0`, then
   `speed` becomes `4.0`, whatever the program had set it to. This is the usual way to tune a
-  value while the program runs. Only the text of the initial value is compared. If you change
-  a constant or a function that the initial value uses, the static keeps its value.
+  value while the program runs. Editing a constant that
+  the initial value is worked out from (`speed = BASE * 2`) does the same. If you change a
+  function that it calls, the static keeps its value.
 - **It is marked `@:resetOnHotReload`.** It goes back to its initial value on every reload. Use
   this for anything derived from code, such as a cache or a lookup table, so that the new code
   builds it again:
@@ -249,6 +250,7 @@ hotreload: field: game.Enemy.target initializer changed (existing objects keep t
 hotreload: field: game.Enemy.hp type changed (Int to Float, existing objects keep their values)
 hotreload: field: game.Enemy.hp, game.Enemy.mp removed, game.Enemy.health added (values not moved)
 hotreload: closure: src/Game.hx:30 changed (in Game.makeCallback, ones made before the reload run the old body)
+hotreload: function: Game.onKey is gone from the new code (anything that still holds it runs its old body)
 hotreload: enum: game.Mood.Angry moved (index 2 to 3, unreached values match another case)
 ```
 
@@ -345,8 +347,9 @@ A reload gives existing objects the new methods. Beyond the cases in
 [Objects get the new code](#objects-get-the-new-code), their fields keep the values they have:
 
 - **A field you add without an initializer** is `undefined` on existing objects.
-- **An edited initializer that isn't a literal or an enum's constant**, such as `new Map()`,
-  `width / 2` or `Moving(3)`, only applies to new objects.
+- **An edited initializer that isn't a literal, an enum's constant or worked out from
+  constants**, such as `new Map()`, `width / 2` with a `width` that isn't `inline` or `final`,
+  or `Moving(3)`, only applies to new objects.
 - **A field whose type changed** keeps its value on existing objects.
 - **Fields removed and added in a way that isn't one rename**, such as two removed and one
   added, or two with different types or initializers, aren't moved. The new names are
@@ -361,6 +364,23 @@ every reload, so take it out once the objects have the value:
 		enemy.target = new Point(0, 0);
 }
 ```
+
+### Endless loops
+
+JavaScript runs one thing at a time, so a loop that never ends would hang the page, and the save
+that fixes it would never load. After a reload, a loop that has run for 10 seconds without letting
+the page continue is stopped with an error, which has the loop's line:
+
+```
+hotreload: loop: stopped after 10 s in a loop that did not end (the error has its line); edit it and save
+Uncaught Error: hotreload: an endless loop, stopped
+```
+
+The fix then loads as any edit does. Until it does, the code's next calls are stopped sooner. Time
+at a breakpoint hardly counts. The code the program started with has no limit, and neither has a
+web worker. `-D hotreload_loop_limit=30` sets another number of seconds, and `0` turns it off and
+leaves the loops as Haxe wrote them. Only Haxe's own loops (`while`, `do` and `for`) are watched,
+not recursion or the code in a `js.Syntax.code`.
 
 ### Only reachable objects are updated
 

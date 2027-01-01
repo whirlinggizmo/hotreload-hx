@@ -67,6 +67,8 @@ class JsSwap {
 		};
 		var bundles:Array<Dynamic> = state.bundles;
 		bundles.push(bundle);
+		if (state.loop == null)
+			state.loop = loopCheck;
 		if (bundles.length > 1) {
 			adoptEnums(bundles[bundles.length - 2].enums, bundle.enums, bundle.adopted);
 			return true;
@@ -74,6 +76,92 @@ class JsSwap {
 		Syntax.code("setTimeout({0}, 0)", poll);
 		Syntax.code("setTimeout({0}, 0)", pollAssets);
 		return false;
+	}
+
+	/**
+		Records the newest bundle's statics' first values, where the build says a first value is
+		worked out from constants only (`fixed`, Builder.isFixed).
+
+		A swap compares them, so an edit to a constant counts as one to the statics it gives
+		their first value (`static var speed = BASE * 2`), whose own text has not changed.
+	**/
+	public static function noteFirstValues() {
+		var bundles:Array<Dynamic> = Syntax.code("globalThis.__hotreload.bundles");
+		var classes:Dynamic = bundles[bundles.length - 1].classes;
+		for (name in Reflect.fields(classes)) {
+			var c:Dynamic = Reflect.field(classes, name);
+			var infos:Dynamic = c == null ? null : c.__hot_statics__;
+			if (infos == null)
+				continue;
+			for (key in Reflect.fields(infos)) {
+				var info:Dynamic = Reflect.field(infos, key);
+				if (info.fixed == true)
+					info.first = Reflect.field(c, key);
+			}
+		}
+	}
+
+	/** How long code may run after a reload without returning, in milliseconds, or 0 for any time. **/
+	static var loopLimit:Float = {
+		var s = haxe.macro.Compiler.getDefine("hotreload_loop_limit");
+		s == null ? 10000 : Std.parseFloat(s) * 1000;
+	};
+
+	static var loopSince:Null<Float> = null;
+	static var loopSpent = 0.0;
+	static var loopStopped = -1;
+	static var loopTurn:Dynamic;
+
+	/**
+		Stops an endless loop that a reload brought in, by throwing from it.
+
+		A hot build's loops call this every 64th time around (Builder.guardLoops). JavaScript runs
+		one thing at a time, so a loop that never ends would hang the page for good, and the fix
+		would never load. The time counts from the first call until the event loop turns. A gap
+		between two calls counts for at most 250 ms, so a breakpoint does not use it up. Once a
+		version was stopped, its next frames are stopped sooner, until another version loads. The
+		code the program started with has no limit, and neither has a worker.
+	**/
+	static function loopCheck() {
+		var state:Dynamic = Syntax.code("globalThis.__hotreload");
+		if (state.bundles.length < 2 || !(loopLimit > 0) || Syntax.code("typeof WorkerGlobalScope != 'undefined'"))
+			return;
+		var now:Float = Syntax.code("performance.now()");
+		if (loopSince == null) {
+			// (A message, as a page in the background has its timers held back.)
+			if (loopTurn == null) {
+				loopTurn = Syntax.code("new MessageChannel()");
+				loopTurn.port1.onmessage = () -> loopSince = null;
+				Syntax.code("if ({0}.port1.unref) { {0}.port1.unref(); {0}.port2.unref(); }", loopTurn);
+			}
+			loopTurn.port2.postMessage(0);
+			loopSpent = 0;
+		} else
+			loopSpent += Math.min(now - loopSince, 250);
+		loopSince = now;
+		if (loopSpent < (loopStopped == state.version ? Math.min(loopLimit, 250) : loopLimit))
+			return;
+		if (loopStopped != state.version)
+			log('loop: stopped after ${loopLimit / 1000} s in a loop that did not end (the error has its line); edit it and save');
+		loopStopped = state.version;
+		throw new js.lib.Error("hotreload: an endless loop, stopped");
+	}
+
+	/**
+		Reports the functions a class lost that something may still hold: a static function passed
+		as a value, or a method that was bound. Whatever holds one runs its old code.
+	**/
+	static function reportRemoved(name:String, o:Dynamic, n:Dynamic) {
+		if (StringTools.startsWith(name, "hotreload."))
+			return;
+		inline function lost(from:Dynamic, to:Dynamic, mark:String)
+			for (key in methods(from))
+				if (key != "constructor" && Reflect.field(Reflect.field(from, key), mark) != null
+					&& (to == null || Syntax.code("typeof {0}[{1}] != 'function'", to, key)))
+					log('function: $name.$key is gone from the new code (anything that still holds it runs its old body)');
+		lost(o, n, "__hot_impl__");
+		if (o.prototype != null)
+			lost(o.prototype, n == null ? null : n.prototype, "__id__");
 	}
 
 	/**
@@ -310,6 +398,10 @@ class JsSwap {
 							functions.set(Reflect.field(o.prototype, key), Reflect.field(n.prototype, key));
 			}
 
+		for (name in Reflect.fields(old.classes))
+			if (Reflect.field(old.classes, name) != null)
+				reportRemoved(name, Reflect.field(old.classes, name), Reflect.field(neu.classes, name));
+
 		// A bound method made before the reload (a hot build's `$bind`, Builder.lateBind)
 		// follows each old method to the new one. The new one takes the old one's id, so
 		// binding it again finds the same function. removeEventListener(CLICK, onClick) then
@@ -367,6 +459,9 @@ class JsSwap {
 						why = ""; // Every reload. Not reported.
 					} else if (n != null && n.init != null && (w == null || w.init != n.init)) {
 						why = 'initial value changed: ${w == null || w.text == null ? "none" : w.text} to ${n.text}';
+					} else if (n != null && w != null && n.fixed == true && w.fixed == true && differs(w.first, n.first)) {
+						// (Its own text is the same: a constant in it was edited.)
+						why = 'initial value changed: ${n.text} is now ${Std.string(n.first)}, was ${Std.string(w.first)}';
 					} else if (w != null && n != null && w.type != null && n.type != null && w.type != n.type) {
 						// The new code declares another type. A value that still fits is carried over.
 						if (sameKind(value, Reflect.field(p.n, key)))
@@ -497,7 +592,8 @@ class JsSwap {
 			}
 			if (w.type != "" && n.type != "" && w.type != n.type)
 				log('field: $name.$f type changed (${w.type} to ${n.type}, existing objects keep their values)');
-			if (n.init != "" && w.init != n.init) {
+			// (Or the same text, `MAX_HP`, whose constant was edited.)
+			if (n.init != "" && (w.init != n.init || (Reflect.hasField(w, "value") && Reflect.hasField(n, "value") && differs(w.value, n.value)))) {
 				var kind:String = Syntax.code("typeof {0}", w.value);
 				var from:Dynamic = null, to:Dynamic = null, found = false;
 				if (Reflect.hasField(w, "value") && Reflect.hasField(n, "value") && (kind == "number" || kind == "string" || kind == "boolean")
@@ -513,6 +609,10 @@ class JsSwap {
 				}
 				if (found) {
 					var fromText = w.text != null ? w.text : haxe.Json.stringify(from), toText = n.text != null ? n.text : haxe.Json.stringify(to);
+					if (fromText == toText) {
+						fromText = haxe.Json.stringify(from);
+						toText = haxe.Json.stringify(to);
+					}
 					log('field: $name.$f initializer changed ($fromText to $toText, existing objects at $fromText take $toText)');
 					retunes.push({field: f, from: from, to: to});
 				} else
@@ -605,6 +705,10 @@ class JsSwap {
 			return w;
 		})({0}, {1}, {2}, {3})", migrate, key, fallback, replaced);
 	}
+
+	/** Returns whether two first values, both numbers, strings or booleans, are not the same. **/
+	static function differs(a:Dynamic, b:Dynamic):Bool
+		return Syntax.code("typeof {0} == typeof {1} && (typeof {0} == 'number' || typeof {0} == 'string' || typeof {0} == 'boolean') && !Object.is({0}, {1})", a, b);
 
 	/**
 		Returns whether a value of one type can be carried over to another.

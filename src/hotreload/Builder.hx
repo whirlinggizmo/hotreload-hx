@@ -27,9 +27,10 @@ typedef FileUses = {mtime:Float, size:Int, uses:Array<StaticUse>, deps:Array<Sta
 /**
 	A class's reload data, as `Builder.collect` keeps it between builds: what is added to its
 	line in the output, the instance fields whose initializers are taken, and where `@:hot` is
-	written, to warn about.
+	written, to warn about. `constants` is true when it holds a value worked out from constants,
+	which an edit to another file can change, so it is not kept.
 **/
-typedef ClassRecord = {js:String, lines:Array<String>, inits:Array<String>, hot:Array<{file:String, min:Int, max:Int}>};
+typedef ClassRecord = {js:String, lines:Array<String>, inits:Array<String>, hot:Array<{file:String, min:Int, max:Int}>, constants:Bool};
 
 /** A source file's classes' records (`Builder.collect`), with the file's stamp. **/
 typedef FileRecords = {mtime:Float, size:Int, classes:Map<String, ClassRecord>};
@@ -212,7 +213,7 @@ class Builder {
 			if (!FileSystem.exists(output))
 				return;
 			var text = sys.io.File.getContent(output);
-			var changed = attach(lateBind(text));
+			var changed = guardLoops(attach(lateBind(text)));
 			if (changed != text)
 				sys.io.File.saveContent(output, changed);
 		});
@@ -490,6 +491,109 @@ class Builder {
 	static function flatPath(path:Array<String>):String
 		return [for (part in path) part.split("_").join("_$")].join("_");
 
+	/** The loop guard's function, beside the output's `"use strict"` (`guardLoops`). **/
+	static inline var LOOP_GUARD = " let $hot_n = 0; const $hot_loop = () => { if( (++$hot_n & 63) == 0 ) { const h = globalThis.__hotreload; if( h && h.loop ) h.loop(); } };";
+
+	/**
+		Makes the output's loops stop when one that a reload brought in never ends.
+
+		Each `while` and `do` loop, which is every loop Haxe writes, calls `$hot_loop` in its
+		condition (`while($hot_loop(),x < 3)`), and JsSwap.loopCheck throws once the code has run
+		too long. Haxe writes `while(` first on its line, or after a `do` block's `}`, so the text
+		of a string is not taken for one. No line moves for the source map. `-D
+		hotreload_loop_limit=0` leaves the loops as they are.
+	**/
+	static function guardLoops(text:String):String {
+		var strict = text.indexOf('"use strict";');
+		var limit = Context.definedValue("hotreload_loop_limit");
+		if (strict < 0 || text.indexOf("$hot_loop") >= 0 || (limit != null && !(Std.parseFloat(limit) > 0)))
+			return text;
+		var started = Sys.time();
+		// (Split and joined: the macro interpreter takes long to go through the text itself.)
+		var parts = text.substr(strict + 13).split("while(");
+		for (i in 1...parts.length) {
+			var before = parts[i - 1];
+			var at = before.length;
+			if (before.endsWith("} "))
+				at -= 2;
+			while (at > 0 && before.fastCodeAt(at - 1) == "\t".code)
+				at--;
+			if (at > 0 && before.fastCodeAt(at - 1) == "\n".code)
+				parts[i] = "$hot_loop()," + parts[i];
+		}
+		var guarded = text.substr(0, strict + 13) + LOOP_GUARD + parts.join("while(");
+		if (Context.defined("hotreload_times"))
+			Sys.println('hotreload: loop guard: ${parts.length - 1} loops, ${Std.int((Sys.time() - started) * 1000)} ms');
+		return guarded;
+	}
+
+	/**
+		Returns whether a static's first value is worked out from constants only: literals,
+		operators, and other statics of which the same is true.
+
+		Each build then gives the same one unless a constant was edited, which a reload can tell
+		by the value (JsSwap.noteFirstValues). One that calls a function or reads the page's state
+		may differ each time it loads, and is compared by its text alone.
+	**/
+	static function isFixed(e:TypedExpr, depth = 0):Bool {
+		if (e == null || depth > 8)
+			return false;
+		return switch (e.expr) {
+			case TConst(TThis | TSuper): false;
+			case TConst(_): true;
+			case TParenthesis(x) | TMeta(_, x) | TCast(x, _): isFixed(x, depth);
+			case TUnop(OpNeg | OpNot | OpNegBits, _, x): isFixed(x, depth);
+			case TBinop(OpAssign | OpAssignOp(_), _, _): false;
+			case TBinop(_, a, b): isFixed(a, depth) && isFixed(b, depth);
+			case TIf(a, b, c): isFixed(a, depth) && isFixed(b, depth) && isFixed(c, depth);
+			case TField(_, FStatic(_.get() => c, _.get() => f)):
+				!c.isExtern && f.kind.match(FVar(AccNormal | AccNo | AccInline | AccCtor, _)) && isFixed(f.expr(), depth + 1);
+			default: false;
+		}
+	}
+
+	/**
+		Returns the value of an instance field's initializer that reads constants (`MAX_HP`,
+		`MAX_HP / 2`), as JSON, or null when it does anything else.
+
+		Inline and final statics are constants here. Another static can change as the program runs.
+	**/
+	static function constantOf(e:TypedExpr, depth = 0):Null<String> {
+		function value(e:TypedExpr, depth:Int):Dynamic {
+			if (e == null || depth > 8)
+				return null;
+			return switch (e.expr) {
+				case TConst(TInt(i)): i;
+				case TConst(TFloat(s)): Std.parseFloat(s);
+				case TConst(TString(s)): s;
+				case TConst(TBool(b)): b;
+				case TParenthesis(x) | TMeta(_, x) | TCast(x, null): value(x, depth);
+				case TUnop(OpNeg, _, x):
+					var v:Dynamic = value(x, depth);
+					v is Float ? -(v : Float) : null;
+				case TBinop(op, a, b):
+					var x:Dynamic = value(a, depth), y:Dynamic = value(b, depth);
+					if (!(x is Float) || !(y is Float))
+						return null;
+					var p:Float = x, q:Float = y;
+					switch (op) {
+						case OpAdd: p + q;
+						case OpSub: p - q;
+						case OpMult: p * q;
+						case OpDiv: p / q;
+						default: null;
+					}
+				case TField(_, FStatic(_.get() => c, _.get() => f)) if (!c.isExtern && (f.isFinal || f.kind.match(FVar(AccInline, _)))):
+					value(f.expr(), depth + 1);
+				default: null;
+			}
+		}
+		var v:Dynamic = value(e, depth);
+		if (v == null || (v is Float && (Math.isNaN(v) || !Math.isFinite(v))))
+			return null;
+		return haxe.Json.stringify(v);
+	}
+
 	/**
 		Builds the main class of a hot build (`@:build`), the one class the macro builds.
 
@@ -535,7 +639,7 @@ class Builder {
 	static var kept:{key:String, path:String, files:Map<String, FileRecords>};
 
 	/** The version of the records' format, which a cache from another one is not read with. **/
-	static inline var RECORDS_FORMAT = 5;
+	static inline var RECORDS_FORMAT = 6;
 
 	/**
 		Reads every class of the program, after typing, for the reload's data.
@@ -593,9 +697,12 @@ class Builder {
 					var record = entry.classes.get(name);
 					if (record == null) {
 						record = readClass(c, file);
-						entry.classes.set(name, record);
-						dirty = true;
 						read++;
+						// One with values from constants that may be another file's is read every build.
+						if (!record.constants) {
+							entry.classes.set(name, record);
+							dirty = true;
+						}
 					}
 					useRecord(c, record, inits);
 				default:
@@ -650,7 +757,7 @@ class Builder {
 					files.set(parts[1], file);
 				case "C" if (file != null):
 					var parts = line.split("\t");
-					record = {js: parts[2], lines: [], inits: parts[3] == "" ? [] : parts[3].split(","), hot: []};
+					record = {js: parts[2], lines: [], inits: parts[3] == "" ? [] : parts[3].split(","), hot: [], constants: false};
 					file.classes.set(parts[1], record);
 				case "H" if (record != null):
 					var parts = line.split("\t");
@@ -741,6 +848,7 @@ class Builder {
 		var hot:Array<{file:String, min:Int, max:Int}> = [];
 		var initNames:Array<String> = [];
 		var code = new CodeInfo();
+		var constants = false;
 		var fields = [for (f in c.statics.get()) {field: f, isStatic: true}].concat([for (f in c.fields.get()) {field: f, isStatic: false}]);
 		if (c.constructor != null)
 			fields.push({field: c.constructor.get(), isStatic: false});
@@ -780,10 +888,17 @@ class Builder {
 						}
 						if (reset)
 							info.push('"reset":true');
+						else if (init != null && init.literal() == null) {
+							constants = constants || isFixed(f.expr());
+							if (isFixed(f.expr()))
+								info.push('"fixed":true');
+						}
 						if (info.length > 0)
 							statics.push('${haxe.Json.stringify(f.name)}:{${info.join(",")}}');
 					} else {
-						code.field(f.name, init, type == null ? "" : type, f.type);
+						var constant = init == null || init.literal() != null ? null : constantOf(f.expr());
+						constants = constants || constant != null;
+						code.field(f.name, init, type == null ? "" : type, f.type, constant);
 						if (init != null && (read == AccNormal || read == AccNo) && !abstractImpl)
 							initNames.push(f.name);
 					}
@@ -809,7 +924,7 @@ class Builder {
 			if (info != null)
 				lines.push('$js.__hot_code__ = $info;');
 		}
-		return {js: js, lines: lines, inits: initNames, hot: hot};
+		return {js: js, lines: lines, inits: initNames, hot: hot, constants: constants};
 	}
 
 	/**
@@ -1402,8 +1517,9 @@ private class CodeInfo {
 		@param init  Its initializer as written, or null when it has none.
 		@param type  Its type as written, or "" when none is.
 		@param typed  Its type as Haxe has it, written or inferred.
+		@param constant  The value as JSON of an initializer that reads constants, or null.
 	**/
-	public function field(name:String, init:Null<Written>, type:String, typed:Type) {
+	public function field(name:String, init:Null<Written>, type:String, typed:Type, ?constant:String) {
 		var info = ['"init":${haxe.Json.stringify(init == null ? "" : init.codeHash())}', '"type":${haxe.Json.stringify(type)}',
 			'"typed":${haxe.Json.stringify(haxe.macro.TypeTools.toString(typed))}'];
 		var literal = init == null ? null : init.literal();
@@ -1414,6 +1530,8 @@ private class CodeInfo {
 			info = info.concat(['"enumName":${haxe.Json.stringify(named.enumName)}', '"ctor":${haxe.Json.stringify(named.ctor)}', '"text":${haxe.Json.stringify(named.text)}']);
 		else if (named != null)
 			info = info.concat(['"value":${named.json}', '"text":${haxe.Json.stringify(named.text)}']);
+		else if (constant != null)
+			info = info.concat(['"value":$constant', '"text":${haxe.Json.stringify(init.shortText())}']);
 		fields.push('${haxe.Json.stringify(name)}:{${info.join(",")}}');
 	}
 

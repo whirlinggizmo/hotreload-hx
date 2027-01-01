@@ -51,8 +51,11 @@ class Reloader {
 
 		A reload's main must not start the program again.
 	**/
-	public static function isReload():Bool
+	public static function isReload():Bool {
+		// (main asks first thing: the statics have their first values, and no code has run.)
+		JsSwap.noteFirstValues();
 		return reloaded;
+	}
 
 	static function __init__() {
 		reloaded = JsSwap.register(Type.resolveClass("hotreload.Reloader"));

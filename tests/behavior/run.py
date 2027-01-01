@@ -710,6 +710,54 @@ def dev_code():
     return sorted(l for l in lines if l.startswith("hotreload:")) + [l for l in lines if not l.startswith("hotreload:")]
 
 
+def dev_constants():
+    """constants/, edited four times: two constants in a file of their own, a function a static
+    holds removed, a loop that never ends, and its fix. Its lines, each uncaught error once, or
+    None"""
+    print("\n== constants edited, a held function removed, an endless loop (JS)")
+    work = os.path.join(HERE, "out", "constants")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "constants"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"],
+                     os.path.join(LOGS, "dev-constants-server.log"))
+    p = None
+    main, config = (os.path.join(work, "src", f) for f in ("Main.hx", "Config.hx"))
+
+    def change(path, *pairs):
+        text = open(path).read()
+        for old, new in pairs:
+            assert old in text, old
+            text = text.replace(old, new)
+        save(path, text)
+
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120, show=False):
+            return None
+        env = dict(os.environ, HOTRELOAD_URL=f"http://127.0.0.1:{port}/__hotreload")
+        p = Program(work, ["node", "out/main.js"], os.path.join(LOGS, "dev-constants.log"), env=env)
+        if not p.wait(r"^constants ", timeout=30):
+            return None
+        for path, pairs, until in [
+                (config, [("BASE = 3", "BASE = 5"), ("MAX_HP = 10", "MAX_HP = 20")], r"^hotreload: reload: done"),
+                (main, [('\tstatic function oldOne()\n\t\treturn "old";\n', ""), ("\t\theld = oldOne;\n", "")], r"^hotreload: reload: done"),
+                (main, [("\t\tticks++;", "\t\twhile (ticks > 0) {}")], r"^constants uncaught"),
+                (main, [("\t\twhile (ticks > 0) {}", "\t\tticks++;")], r"^hotreload: reload: done")]:
+            change(path, *pairs)
+            if not p.wait(until, timeout=60):
+                return None
+            time.sleep(0.3)
+        lines = [l for l in open(p.log).read().splitlines()
+                 if l.startswith(("constants ", "hotreload: static:", "hotreload: field:", "hotreload: function:", "hotreload: loop:"))]
+        return [l for i, l in enumerate(lines) if not l.startswith("constants uncaught") or l not in lines[:i]]
+    finally:
+        if p:
+            p.stop()
+        server.stop()
+
+
 def dev_imports():
     """imports/, edited twice: fields added to the carried-over box, in the same reload as a
     class that fails as the bundle loads, then that class fixed alone. The second reload's
@@ -888,6 +936,19 @@ DEV_CODE = ["hotreload: closure: src/Main.hx:31 changed (in Main.main, ones made
 
 # the loop test's lines: an edit inside main's while loop names the loop, one inside its
 # for loop (setup that has run) doesn't
+# the constants test's lines: seed kept, as it is another number each time it is worked out
+DEV_CONSTANTS = ["constants speed=6 seed=kept hurt=7 whole=10 held=old",
+                 "hotreload: field: Enemy.hp initializer changed (10 to 20, existing objects at 10 take 20)",
+                 "hotreload: static: Config.MAX_HP reset (initial value changed: 10 to 20)",
+                 "hotreload: static: Main.speed reset (initial value changed: Config.BASE * 2 is now 10, was 6)",
+                 "constants speed=10 seed=kept hurt=7 whole=20 held=old",
+                 "hotreload: function: Main.oldOne is gone from the new code (anything that still holds it runs its old body)",
+                 "constants speed=10 seed=kept hurt=7 whole=20 held=old",
+                 "constants speed=10 seed=kept hurt=7 whole=20 held=old",
+                 "hotreload: loop: stopped after 1 s in a loop that did not end (the error has its line); edit it and save",
+                 "constants uncaught hotreload: an endless loop, stopped",
+                 "constants speed=10 seed=kept hurt=7 whole=20 held=old"]
+
 DEV_LOOP = ["hotreload: main: Main.main changed in the loop at src/Main.hx:13 (a running loop keeps its old body); move the body into a function the loop calls",
             "hotreload: main: Main.main changed (not run again); use an @:afterHotReload hook"]
 
@@ -953,6 +1014,9 @@ def check(name, result):
     if "dev_code" in result and result["dev_code"] != DEV_CODE:
         print(f"  FAILED {name}, what a reload cannot bring in: {result['dev_code']!r}, expected {DEV_CODE!r}")
         failures += 1
+    if "dev_constants" in result and result["dev_constants"] != DEV_CONSTANTS:
+        print(f"  FAILED {name}, constants, a removed function, an endless loop: {result['dev_constants']!r}, expected {DEV_CONSTANTS!r}")
+        failures += 1
     if "dev_loop" in result and result["dev_loop"] != DEV_LOOP:
         print(f"  FAILED {name}, an edit inside a loop in main: {result['dev_loop']!r}, expected {DEV_LOOP!r}")
         failures += 1
@@ -1008,6 +1072,7 @@ if __name__ == "__main__":
     result["dev_tls"] = dev_tls()
     result["dev_isolated"] = dev_isolated()
     result["dev_loop"] = dev_loop()
+    result["dev_constants"] = dev_constants()
     result["dev_imports"] = dev_imports()
     result["dev_recovery"] = dev_recovery()
     result["server"] = server()

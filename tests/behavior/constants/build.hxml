@@ -1,0 +1,6 @@
+# the constants test: run.py serves a copy of it with hotreload.DevServer and runs it in node
+-cp src
+-lib hotreload-hx
+-D hotreload_loop_limit=1
+--main Main
+--js out/main.js
