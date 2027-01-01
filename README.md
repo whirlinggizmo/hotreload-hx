@@ -414,6 +414,11 @@ static var enemies:Array<Enemy> = [];
 If something goes wrong during a reload, the program keeps running and the next save tries
 again:
 
+- An error in the new code that ends the page's loop doesn't end the session. A loop that asks for
+  its next frame at the end of each one (`requestAnimationFrame(step)`) stops at the first error in
+  a frame. The page stands still, on the state it had, and the loop goes on after the next reload.
+  The frame that failed isn't undone: what it did before the error stays. Loops on `setTimeout`
+  aren't restarted.
 - A hook or callback that throws is reported. The other hooks still run and the reload
   continues.
 - A new build that throws while loading (from a static initializer, for example) is thrown
@@ -421,6 +426,8 @@ again:
 - A failure partway through the swap is reported. Save again to retry.
 
 ```
+hotreload: frames: stopped by an error in a frame; edit it and save, and they go on
+hotreload: frames: go on after the error
 hotreload: hook: game.Level.rebuild failed (TypeError: cannot read properties of null)
 hotreload: reload: cannot load /main.js (Error: bad init)
 hotreload: reload: failed (TypeError: ...); save again to retry

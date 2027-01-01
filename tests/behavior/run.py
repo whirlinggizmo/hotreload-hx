@@ -41,6 +41,10 @@ it runs, and its builds. It checks the rules for statics:
   a native Map's keys and a native Set's items are walked;
 - a web worker started from the hot bundle takes on the new code with the page (in
   headless Chromium, when there is one);
+- a page's loop that an error in a frame ended goes on after the reload that fixes it, as one
+  loop; one that had asked for its next frame already isn't doubled, and one the page
+  cancelled, or a frame asked for once, isn't started again (in headless Chromium, when there
+  is one);
 - --cross-origin-isolated sends COOP and COEP only when given, and the page is then isolated
   (in headless Chromium, when there is one);
 - tools/tls-proxy.js, a sidecar found through {hotreload} and pointed at {port}, serves the
@@ -685,6 +689,70 @@ def dev_worker():
         server.stop()
 
 
+def dev_frames():
+    """frames/, served and opened in headless Chromium: whether a loop that an error in a frame
+    ended goes on after the reload that fixes it, once, and nothing else is started. Its lines,
+    "skipped" when there is no headless Chromium, or None"""
+    print("\n== an error in a frame, and its fix (JS, headless Chromium)")
+    chromium = headless_chromium()
+    if chromium is None:
+        print("    skipped: no headless Chromium (set CHROMIUM, or install Playwright's)")
+        return "skipped"
+    work = os.path.join(HERE, "out", "frames")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "frames"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"],
+                     os.path.join(LOGS, "dev-frames-server.log"))
+    browser = None
+    console = r'CONSOLE.*?\] "(frames-test [^"]*)"'
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120, show=False):
+            return None
+        # (its console lines are in its log, with --enable-logging)
+        browser = Program(work, [chromium, "--no-sandbox", "--enable-logging=stderr", "--v=0",
+                                 "--user-data-dir=" + os.path.join(work, "profile"), f"http://127.0.0.1:{port}/index.html"],
+                          os.path.join(LOGS, "dev-frames-browser.log"))
+
+        def seen():
+            return re.findall(console, open(browser.log).read())
+
+        def wait_for(lines):
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                if all(l in seen() for l in lines):
+                    return True
+                time.sleep(0.1)
+            print(f"    !! timed out waiting for {lines}")
+            return False
+
+        if not wait_for(["frames-test v1", DEV_FRAMES[0]]):
+            return None
+        main = os.path.join(work, "src", "Main.hx")
+        edit(main, "BROKEN = false", "BROKEN = true")
+        for l in ["frames: stopped by an error in a frame", "reload: done"]:
+            deadline = time.time() + 60
+            while l not in open(browser.log).read():
+                if time.time() > deadline:
+                    print("    !! timed out waiting for " + l)
+                    return None
+                time.sleep(0.1)
+        time.sleep(0.5)
+        save(main, open(main).read().replace("BROKEN = true", "BROKEN = false").replace('VERSION = "v1"', 'VERSION = "v2"'))
+        if not wait_for([DEV_FRAMES[1]]):
+            return None
+        lines = seen()
+        for l in lines:
+            print("    | " + l)
+        return [l for l in lines if " last=" in l]
+    finally:
+        if browser:
+            browser.stop()
+        server.stop()
+
+
 def dev_code():
     """code/, edited once in what a reload cannot bring in: main, a closure main made, the
     constructor of an object made before, a field initializer, a field's type, and a field
@@ -973,6 +1041,8 @@ DEV_COLLECTIONS = ["collections moods=a,b,c,d key=k,null item=k,null",
                    "collections moods=a,b,c,d key=k,5 item=k,5"]
 
 # the worker test's lines, sorted: the page and the worker, each before and after the reload
+DEV_FRAMES = ["frames-test v1 last=30 first=as many cancelled=runs once=0",
+              "frames-test v2 last=30 first=as many cancelled=stopped once=1"]
 DEV_WORKER = ["worker-test page v1", "worker-test page v2", "worker-test worker v1", "worker-test worker v2"]
 
 
@@ -1032,6 +1102,9 @@ def check(name, result):
     if "dev_worker" in result and result["dev_worker"] not in ("skipped", DEV_WORKER):
         print(f"  FAILED {name}, a web worker across a reload: {result['dev_worker']!r}, expected {DEV_WORKER!r}")
         failures += 1
+    if "dev_frames" in result and result["dev_frames"] not in ("skipped", DEV_FRAMES):
+        print(f"  FAILED {name}, an error in a frame and its fix: {result['dev_frames']!r}, expected {DEV_FRAMES!r}")
+        failures += 1
     if result.get("dev_watch") is False:
         print(f"  FAILED {name}: the DevServer didn't watch and build a directory it was told to watch")
         failures += 1
@@ -1069,6 +1142,7 @@ if __name__ == "__main__":
     result["dev_collections"] = dev_collections()
     result["dev_code"] = dev_code()
     result["dev_worker"] = dev_worker()
+    result["dev_frames"] = dev_frames()
     result["dev_tls"] = dev_tls()
     result["dev_isolated"] = dev_isolated()
     result["dev_loop"] = dev_loop()

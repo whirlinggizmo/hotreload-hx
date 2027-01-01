@@ -73,6 +73,7 @@ class JsSwap {
 			adoptEnums(bundles[bundles.length - 2].enums, bundle.enums, bundle.adopted);
 			return true;
 		}
+		watchFrames();
 		Syntax.code("setTimeout({0}, 0)", poll);
 		Syntax.code("setTimeout({0}, 0)", pollAssets);
 		return false;
@@ -99,6 +100,72 @@ class JsSwap {
 					info.first = Reflect.field(c, key);
 			}
 		}
+	}
+
+	/** The loops an error ended: each one's frame callback, and the id of its last request. **/
+	static var endedFrames:Array<{callback:Dynamic, id:Int}> = [];
+
+	/**
+		Watches the page's frames, so that a loop an error ended goes on after the next reload.
+
+		A loop that asks for its next frame at the end of each one (`requestAnimationFrame(step)`
+		last in `step`) ends at the first error in a frame: no frame is asked for again, and the
+		save that fixes the error would load into a page that stands still. The callback of a
+		frame that threw without having asked for another is kept, and asked for again once a
+		reload is done (resumeFrames). Only one that a frame asked for, as a loop's is: one asked
+		for once, by an event's handler say, is not repeated. One the program cancels is dropped.
+		The error itself is not caught, so a debugger stops where it was thrown.
+	**/
+	static function watchFrames() {
+		Syntax.code("(() => {
+			const request = globalThis.requestAnimationFrame, cancel = globalThis.cancelAnimationFrame;
+			if (typeof request != 'function' || typeof cancel != 'function')
+				return;
+			let asked = 0, inFrame = false;
+			globalThis.requestAnimationFrame = function(callback) {
+				asked++;
+				if (typeof callback != 'function')
+					return request.call(globalThis, callback);
+				const loop = inFrame;
+				const id = request.call(globalThis, function(time) {
+					const before = asked;
+					let ended = true;
+					inFrame = true;
+					try {
+						callback.call(this, time);
+						ended = false;
+					} finally {
+						inFrame = false;
+						if (ended && loop && asked == before)
+							{0}(callback, id);
+					}
+				});
+				return id;
+			};
+			globalThis.cancelAnimationFrame = function(id) {
+				{1}(id);
+				return cancel.call(globalThis, id);
+			};
+		})()", frameEnded, frameCancelled);
+	}
+
+	static function frameEnded(callback:Dynamic, id:Int) {
+		log("frames: stopped by an error in a frame; edit it and save, and they go on");
+		endedFrames.push({callback: callback, id: id});
+	}
+
+	static function frameCancelled(id:Int)
+		endedFrames = endedFrames.filter(f -> f.id != id);
+
+	/** Asks again for the frames that an error ended, as the loops they belong to would have. **/
+	static function resumeFrames() {
+		var ended = endedFrames;
+		endedFrames = [];
+		if (ended.length == 0)
+			return;
+		log("frames: go on after the error");
+		// (From a frame, so that each counts as a loop's again, and may fail again.)
+		Syntax.code("requestAnimationFrame(() => { for (const f of {0}) requestAnimationFrame(f.callback); })", ended);
 	}
 
 	/** How long code may run after a reload without returning, in milliseconds, or 0 for any time. **/
@@ -525,6 +592,7 @@ class JsSwap {
 				}
 		log('reload: done (${[for (p in pairs) if (p.carry) p].length} classes, $kept statics kept, $reset reset, ${walker.objects} objects, '
 			+ '${Math.round((haxe.Timer.stamp() - start) * 1000)} ms)');
+		resumeFrames();
 	}
 
 	/**
