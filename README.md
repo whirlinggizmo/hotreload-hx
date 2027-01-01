@@ -444,7 +444,7 @@ haxe -lib hotreload-hx --run hotreload.DevServer [options] build.hxml
 | `--port <n>`                   | The port to serve on. Defaults to 8080.                                        |
 | `--mount /assets=../assets`    | Serves another directory at a URL path. Range requests are supported.          |
 | `--watch ../lib/src`           | Also rebuilds when files there change, for a library you are editing.          |
-| `--reload-define <name[=v]>`   | A define used only for the rebuilds, not the first build.                      |
+| `--reload-define <name[=v]>`   | A define used only for the rebuilds, not the first build. The first save then compiles the whole program again. |
 | `--no-compilation-server`      | Runs a separate `haxe` for each rebuild instead of a compilation server.       |
 | `--sidecar <command>`          | Runs a command alongside the server, such as an HTTPS proxy.                    |
 | `--log <file>`                 | Writes the server's output, and the builds', to a file.                        |

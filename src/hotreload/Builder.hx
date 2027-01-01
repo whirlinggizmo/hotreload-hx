@@ -27,10 +27,12 @@ typedef FileUses = {mtime:Float, size:Int, uses:Array<StaticUse>, deps:Array<Sta
 /**
 	A class's reload data, as `Builder.collect` keeps it between builds: what is added to its
 	line in the output, the instance fields whose initializers are taken, and where `@:hot` is
-	written, to warn about. `constants` is true when it holds a value worked out from constants,
-	which an edit to another file can change, so it is not kept.
+	written, to warn about. `constants` has what it found of the fields whose first values are
+	worked out from constants, when there are any: an edit to another file can change those, so
+	they are compared before a kept record is used (`Builder.sameConstants`).
 **/
-typedef ClassRecord = {js:String, lines:Array<String>, inits:Array<String>, hot:Array<{file:String, min:Int, max:Int}>, constants:Bool};
+typedef ClassRecord = {js:String, lines:Array<String>, inits:Array<String>, hot:Array<{file:String, min:Int, max:Int}>,
+	constants:Array<{field:String, isStatic:Bool, found:String}>};
 
 /** A source file's classes' records (`Builder.collect`), with the file's stamp. **/
 typedef FileRecords = {mtime:Float, size:Int, classes:Map<String, ClassRecord>};
@@ -38,7 +40,7 @@ typedef FileRecords = {mtime:Float, size:Int, classes:Map<String, ClassRecord>};
 private enum Mode {
 	Off;
 	Js;       // A hot build (-D hotreload), which hotreload.DevServer serves and rebuilds.
-	JsReload; // A reload's build (-D hotreload_reload), which the DevServer starts.
+	JsReload; // A reload's build, which the DevServer starts (the files that changed are listed), or -D hotreload_reload.
 }
 #end
 
@@ -110,7 +112,8 @@ class Builder {
 			Sys.stderr().flush();
 			return;
 		}
-		mode = Context.defined("hotreload_reload") ? JsReload : Js;
+		// (The DevServer's first build has the same defines as its rebuilds, and an empty list.)
+		mode = Context.defined("hotreload_reload") || changedFiles().keys().hasNext() ? JsReload : Js;
 		invalidate();
 		initJs();
 		// Nothing the program calls refers to the hooks' class. A reload finds it by name in
@@ -345,6 +348,7 @@ class Builder {
 		how names elsewhere resolve, so it makes every file walk again.
 	**/
 	static function findStaticValues(types:Array<ModuleType>) {
+		var started = Sys.time();
 		staticValues = [];
 		var cache:Map<String, FileUses> = [];
 		if (usesCache != null && FileSystem.exists(usesCache)) {
@@ -437,7 +441,7 @@ class Builder {
 				sys.io.File.saveContent(usesCache, haxe.Json.stringify(fresh));
 			} catch (_) {}
 		if (Context.defined("hotreload_times"))
-			Sys.println('hotreload: static values: ${files.length} files, $walked walked');
+			Sys.println('hotreload: static values: ${files.length} files, $walked walked, ${Std.int((Sys.time() - started) * 1000)} ms');
 	}
 
 	static function valuesIn(e:TypedExpr, called:Bool) {
@@ -639,7 +643,7 @@ class Builder {
 	static var kept:{key:String, path:String, files:Map<String, FileRecords>};
 
 	/** The version of the records' format, which a cache from another one is not read with. **/
-	static inline var RECORDS_FORMAT = 6;
+	static inline var RECORDS_FORMAT = 7;
 
 	/**
 		Reads every class of the program, after typing, for the reload's data.
@@ -653,7 +657,8 @@ class Builder {
 
 		A class's record depends only on its file's text, the defines and the main class. The
 		records are kept between builds (recordsCache, beside the output), by each file's size
-		and modification time, so a file is read again only when it changed. The initializers
+		and modification time, so a file is read again only when it changed, or when a constant
+		that one of its fields starts from did (`sameConstants`). The initializers
 		are typed code, taken every build, so a class has them in every bundle, also one built
 		after a bundle that added a field failed to load.
 	**/
@@ -695,14 +700,11 @@ class Builder {
 					}
 					var name = fullName(c.pack, c.name);
 					var record = entry.classes.get(name);
-					if (record == null) {
+					if (record == null || !sameConstants(c, record)) {
 						record = readClass(c, file);
 						read++;
-						// One with values from constants that may be another file's is read every build.
-						if (!record.constants) {
-							entry.classes.set(name, record);
-							dirty = true;
-						}
+						entry.classes.set(name, record);
+						dirty = true;
 					}
 					useRecord(c, record, inits);
 				default:
@@ -729,12 +731,39 @@ class Builder {
 	}
 
 	/**
+		Returns whether the fields of a class whose first values are worked out from constants
+		still give what its kept record found. Another file's constant can have been edited.
+	**/
+	static function sameConstants(c:ClassType, record:ClassRecord):Bool {
+		if (record.constants.length == 0)
+			return true;
+		var statics = c.statics.get(), fields = c.fields.get();
+		return record.constants.foreach(k -> {
+			var f = (k.isStatic ? statics : fields).find(f -> f.name == k.field);
+			f != null && constantFound(f, k.isStatic) == k.found;
+		});
+	}
+
+	/**
+		Returns what a record has of a field's first value that isn't a literal: of a static,
+		whether it is worked out from constants only (`isFixed`), and of an instance's field, its
+		value if it is (`constantOf`). "" when it isn't.
+	**/
+	static function constantFound(f:ClassField, isStatic:Bool):String {
+		if (isStatic)
+			return isFixed(f.expr()) ? "fixed" : "";
+		var value = constantOf(f.expr());
+		return value == null ? "" : value;
+	}
+
+	/**
 		Reads the records kept between builds (`collect`).
 
 		They are kept as lines, which the macro interpreter reads and writes several times
 		faster than JSON: `F` a file (its path, modification time and size), `C` one of its
 		classes (its name, JS name and fields whose initializers are taken), `H` where the
-		class has `@:hot`, and `L` a line `attach` adds to it.
+		class has `@:hot`, `V` what was found of a field that starts from constants, and `L` a
+		line `attach` adds to it.
 
 		@return  The records, or none when there are none for this key.
 	**/
@@ -757,11 +786,14 @@ class Builder {
 					files.set(parts[1], file);
 				case "C" if (file != null):
 					var parts = line.split("\t");
-					record = {js: parts[2], lines: [], inits: parts[3] == "" ? [] : parts[3].split(","), hot: [], constants: false};
+					record = {js: parts[2], lines: [], inits: parts[3] == "" ? [] : parts[3].split(","), hot: [], constants: []};
 					file.classes.set(parts[1], record);
 				case "H" if (record != null):
 					var parts = line.split("\t");
 					record.hot.push({min: Std.parseInt(parts[1]), max: Std.parseInt(parts[2]), file: parts.slice(3).join("\t")});
+				case "V" if (record != null):
+					var parts = line.split("\t");
+					record.constants.push({isStatic: parts[1] == "s", field: parts[2], found: parts.slice(3).join("\t")});
 				case "L" if (record != null):
 					record.lines.push(line.substr(2));
 				default:
@@ -780,6 +812,8 @@ class Builder {
 				out.add('C\t$cls\t${record.js}\t${record.inits.join(",")}\n');
 				for (h in record.hot)
 					out.add('H\t${h.min}\t${h.max}\t${h.file}\n');
+				for (k in record.constants)
+					out.add('V\t${k.isStatic ? "s" : "i"}\t${k.field}\t${k.found}\n');
 				for (line in record.lines)
 					out.add('L\t$line\n');
 			}
@@ -848,7 +882,7 @@ class Builder {
 		var hot:Array<{file:String, min:Int, max:Int}> = [];
 		var initNames:Array<String> = [];
 		var code = new CodeInfo();
-		var constants = false;
+		var constants = [];
 		var fields = [for (f in c.statics.get()) {field: f, isStatic: true}].concat([for (f in c.fields.get()) {field: f, isStatic: false}]);
 		if (c.constructor != null)
 			fields.push({field: c.constructor.get(), isStatic: false});
@@ -889,16 +923,20 @@ class Builder {
 						if (reset)
 							info.push('"reset":true');
 						else if (init != null && init.literal() == null) {
-							constants = constants || isFixed(f.expr());
-							if (isFixed(f.expr()))
+							var found = constantFound(f, true);
+							constants.push({field: f.name, isStatic: true, found: found});
+							if (found != "")
 								info.push('"fixed":true');
 						}
 						if (info.length > 0)
 							statics.push('${haxe.Json.stringify(f.name)}:{${info.join(",")}}');
 					} else {
-						var constant = init == null || init.literal() != null ? null : constantOf(f.expr());
-						constants = constants || constant != null;
-						code.field(f.name, init, type == null ? "" : type, f.type, constant);
+						var found = "";
+						if (init != null && init.literal() == null) {
+							found = constantFound(f, false);
+							constants.push({field: f.name, isStatic: false, found: found});
+						}
+						code.field(f.name, init, type == null ? "" : type, f.type, found == "" ? null : found);
 						if (init != null && (read == AccNormal || read == AccNo) && !abstractImpl)
 							initNames.push(f.name);
 					}
@@ -924,6 +962,9 @@ class Builder {
 			if (info != null)
 				lines.push('$js.__hot_code__ = $info;');
 		}
+		// (Without any, nothing another file's edit changes is in the record.)
+		if (constants.foreach(k -> k.found == ""))
+			constants = [];
 		return {js: js, lines: lines, inits: initNames, hot: hot, constants: constants};
 	}
 

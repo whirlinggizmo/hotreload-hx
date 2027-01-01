@@ -242,12 +242,21 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 			Sys.exit(1);
 		}
 
-		// The first build is hot and writes a config file that describes it. The file is in the
-		// system's temporary directory, so one a stopped build leaves is not left in the project.
-		var configFile = Path.join([tempDir(), "hotreload-" + Std.random(1 << 30) + ".json"]);
+		// The first build is hot and writes a config file that describes it. The files a build and
+		// this exchange are in the system's temporary directory, and have this project's and port's
+		// names, so the ones a stopped server leaves aren't in the project, and are used again.
+		var files = Path.join([tempDir(), 'hotreload-$port-' + haxe.crypto.Md5.encode(buildCwd).substr(0, 12)]);
+		configFile = files + ".json";
+		changedFile = files + ".changed";
 		say("hotreload: build: started");
-		// The library is added whether the build names it or not.
-		var code = runHaxe(build.concat(["-lib", "hotreload-hx", "-D", "hotreload", "-D", 'hotreload_config=$configFile']));
+		// It goes through the compilation server, with the defines the rebuilds have: the compiler
+		// keeps what it compiled apart by its defines, so the first save would otherwise compile the
+		// whole program again. (With --reload-define, it still does.)
+		var compilationServer = useServer ? startCompilationServer() : null;
+		if (FileSystem.exists(configFile))
+			FileSystem.deleteFile(configFile);
+		File.saveContent(changedFile, "");
+		var code = runHaxe(buildArgs(compilationServer));
 		if (code != 0 || !FileSystem.exists(configFile)) {
 			if (FileSystem.exists(configFile))
 				FileSystem.deleteFile(configFile);
@@ -280,7 +289,6 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 			say('hotreload: serve: cannot use port $port ($failure); choose another with --port <n>');
 			Sys.exit(1);
 		}
-		var compilationServer = useServer ? startCompilationServer() : null;
 		Thread.create(() -> serveRequests(loop, server));
 		say('hotreload: serve: http://localhost:$port/ (${relative(root)})');
 		for (url => dir in mounts)
@@ -631,6 +639,22 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 			say('hotreload: watch: excluding ${[for (d in excluded) relative(d) + "/"].join(", ")} (libraries in the project\'s .haxelib/)');
 	}
 
+	/** The file a build describes itself in, and the one that lists the files changed since the last. **/
+	static var configFile:String;
+
+	static var changedFile:String;
+
+	/**
+		Returns the arguments of a build, the first one's and the rebuilds' alike. What differs
+		goes through the two files, whose paths (defines) stay the same.
+	**/
+	static function buildArgs(compilationServer:String):Array<String> {
+		// (The library is added whether the build names it or not.)
+		var args = ["--cwd", buildCwd].concat(build).concat(["-lib", "hotreload-hx", "-D", "hotreload",
+			"-D", 'hotreload_invalidate=$changedFile', "-D", 'hotreload_config=$configFile']);
+		return compilationServer == null ? args : ["--connect", compilationServer].concat(args);
+	}
+
 	/**
 		Builds again for the changed files.
 
@@ -642,17 +666,10 @@ background, log and restart. To stop a server: --macro hotreload.DevServer.stop(
 		lock.acquire();
 		var next = version + 1;
 		lock.release();
-		// The changed sources go through a file whose path (a define) is the same each build. The
-		// config file the build describes itself in has a fixed path too.
-		var list = Path.join([Path.directory(config.js), ".hotreload-changed"]);
-		File.saveContent(list, [for (p in changed) if (p.endsWith(".hx")) p].join("\n"));
-		var configFile = Path.join([Path.directory(config.js), ".hotreload-config.json"]);
-		var args = ["--cwd", buildCwd].concat(build).concat(["-lib", "hotreload-hx", "-D", "hotreload", "-D", "hotreload_reload",
-			"-D", 'hotreload_invalidate=$list', "-D", 'hotreload_config=$configFile']);
+		File.saveContent(changedFile, changed.join("\n"));
+		var args = buildArgs(compilationServer);
 		for (d in reloadDefines)
 			args = args.concat(["-D", d]);
-		if (compilationServer != null)
-			args = ["--connect", compilationServer].concat(args);
 		var code = runHaxe(args);
 		// An edited hxml may have changed the class paths. The new ones are watched from now on.
 		var relisted = false;

@@ -18,6 +18,7 @@ it runs, and its builds. It checks the rules for statics:
   isn't run early;
 - hotreload-hx's own classes are never the project's, even with its src/ among the
   project's class paths: not warned about;
+- the first save of a session compiles what was saved, not the whole program again;
 - the DevServer shows a build's warnings as the build finishes, not when it stops;
 - a library in the project's own repository (.haxelib/, haxelib newrepo), inside its
   directory, isn't the project's: its code isn't warned about, nor its directory watched;
@@ -753,6 +754,31 @@ def dev_frames():
         server.stop()
 
 
+def dev_first():
+    """first/, served, and one file saved: whether the first save compiles that file only, and not
+    the whole program again. How often the class that wasn't saved was compiled, or None"""
+    print("\n== the first save")
+    work = os.path.join(HERE, "out", "first")
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(HERE, "first"), work)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    log = os.path.join(LOGS, "dev-first-server.log")
+    server = Program(work, ["haxe", "-lib", "hotreload-hx", "--run", "hotreload.DevServer", "--port", str(port), "build.hxml"], log)
+    try:
+        if not server.wait(r"hotreload: ready", timeout=120):
+            return None
+        edit(os.path.join(work, "src", "Game.hx"), '"first"', '"second"')
+        if not server.wait(r"hotreload: build: done", timeout=120):
+            return None
+        if '"second"' not in open(os.path.join(work, "out", "main.js")).read():
+            return None
+        return open(log).read().count("first-save: Other compiled")
+    finally:
+        server.stop()
+
+
 def dev_code():
     """code/, edited once in what a reload cannot bring in: main, a closure main made, the
     constructor of an object made before, a field initializer, a field's type, and a field
@@ -1105,6 +1131,9 @@ def check(name, result):
     if "dev_frames" in result and result["dev_frames"] not in ("skipped", DEV_FRAMES):
         print(f"  FAILED {name}, an error in a frame and its fix: {result['dev_frames']!r}, expected {DEV_FRAMES!r}")
         failures += 1
+    if result.get("dev_first") != 1:
+        print(f"  FAILED {name}: the first save compiled a class that wasn't saved (compiled {result.get('dev_first')!r} times, expected 1)")
+        failures += 1
     if result.get("dev_watch") is False:
         print(f"  FAILED {name}: the DevServer didn't watch and build a directory it was told to watch")
         failures += 1
@@ -1140,6 +1169,7 @@ if __name__ == "__main__":
     result["dev_dynamic"] = dev_dynamic()
     result["dev_enums"] = dev_enums()
     result["dev_collections"] = dev_collections()
+    result["dev_first"] = dev_first()
     result["dev_code"] = dev_code()
     result["dev_worker"] = dev_worker()
     result["dev_frames"] = dev_frames()

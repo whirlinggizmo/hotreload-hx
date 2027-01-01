@@ -1,0 +1,5 @@
+# the first save's test: run.py serves a copy of it with hotreload.DevServer and saves Game.hx once
+-cp src
+-lib hotreload-hx
+--main Main
+--js out/main.js
